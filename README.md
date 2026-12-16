@@ -51,14 +51,14 @@ cargo build --release
 cargo build --release --manifest-path loader/Cargo.toml
 ```
 
-Обе сборки и smoke userland проверяются в CI при каждом пуше.
+Обе сборки, smoke userland и boot-smoke в QEMU проверяются в CI при каждом пуше.
 
 ## Userland
 
 Пользовательский мир Silex свой, на Rust. Ядро остаётся совместимым с Linux ABI, поэтому чужие статические бинарники по-прежнему запускаются, но наши программы libc не используют.
 
-- userland/kurogane - базовая библиотека вместо glibc и musl. Прямые системные вызовы Linux ABI из Rust через инструкцию syscall, поверх них безопасный API: файлы, процессы, errno, разбор argv. Части std замещаются по мере роста.
-- userland/aetheris - будущий init системы. Сейчас каркас: точка входа _start без crt, разбор argv, режим smoke, который на живом ядре или на любом Linux-хосте проверяет fork, wait4, execve и чтение файлов, при успехе выходит с кодом 0.
+- userland/kurogane - базовая библиотека вместо glibc и musl. Прямые системные вызовы Linux ABI из Rust через инструкцию syscall, поверх них безопасный API: файлы и директории (getdents64, mount, chdir, chroot), процессы (fork, execve, wait4), сигналы с собственным SA_RESTORER-трамплином вместо трамплина libc, nanosleep, errno, разбор argv. Части std замещаются по мере роста.
+- userland/aetheris - init системы. Точка входа _start без crt, разбор argv, как PID 1 монтирует proc, sysfs и devtmpfs, игнорирует сигналы завершения, запускает /bin/sh и перезапускает его, собирая зомби через wait4. Режим --init-test выполняет те же шаги плюс проверки сигналов, сна, readdir и execve и выходит с кодом 0, режим --smoke гоняет проверки на любом Linux-хосте.
 
 Готовые Rust-библиотеки уровня libc существуют (relibc, rustix), но базу делаем свою: она маленькая, прозрачная и растёт ровно под нужды Silex.
 
@@ -68,6 +68,16 @@ cargo build --release --manifest-path loader/Cargo.toml
 cd userland/aetheris
 cargo build --release
 ./target/x86_64-unknown-none/release/aetheris --smoke
+./target/x86_64-unknown-none/release/aetheris --init-test
+```
+
+## Boot с aetheris
+
+scripts/silex-boot.sh собирает минимальный initramfs, где /init это aetheris, и грузит ядро в QEMU. Режим --test передаёт cmdline silex-test: init монтирует файловые системы, гоняет проверки и выходит, скрипт сверяет серийный лог с ожидаемыми строками, включая 'init exited with status 0x0' от ядра. Режим --shell добавляет в initramfs busybox и оставляет интерактивный шелл на serial-консоли.
+
+```sh
+scripts/silex-boot.sh --test
+scripts/silex-boot.sh --shell
 ```
 
 ## Запуск
