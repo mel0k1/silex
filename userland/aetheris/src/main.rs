@@ -182,9 +182,9 @@ fn shell_loop() -> ! {
 
 fn init_checks() {
     signal_check();
-    sleep_check();
     readdir_check();
     exec_check(b"init child ok");
+    sleep_check();
 }
 
 fn signal_check() {
@@ -201,6 +201,15 @@ fn signal_check() {
 }
 
 fn sleep_check() {
+    match time::clock_gettime(1) {
+        Ok(ts) => print_num(b"clock ", ts.sec as u64, b"\n"),
+        Err(e) => {
+            let _ = io::write(io::STDOUT, b"clock fail ");
+            let _ = io::write(io::STDOUT, e.name().as_bytes());
+            let _ = io::write(io::STDOUT, b"\n");
+        }
+    }
+    let _ = io::write(io::STDOUT, b"pre sleep\n");
     if time::nanosleep(&Timespec::from_millis(50)).is_ok() {
         let _ = io::write(io::STDOUT, b"sleep ok\n");
     } else {

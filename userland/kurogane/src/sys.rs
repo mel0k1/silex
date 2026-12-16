@@ -12,6 +12,7 @@ pub mod nr {
     pub const RT_SIGACTION: usize = 13;
     pub const RT_SIGPROCMASK: usize = 14;
     pub const NANOSLEEP: usize = 35;
+    pub const CLOCK_GETTIME: usize = 228;
     pub const GETPID: usize = 39;
     pub const FORK: usize = 57;
     pub const EXECVE: usize = 59;

@@ -28,3 +28,15 @@ pub fn nanosleep(dur: &Timespec) -> Result<(), Errno> {
     };
     sys::cvt(ret).map(|_| ())
 }
+
+pub fn clock_gettime(clk: i32) -> Result<Timespec, Errno> {
+    let mut ts = Timespec { sec: 0, nsec: 0 };
+    let ret = unsafe {
+        sys::syscall2(
+            nr::CLOCK_GETTIME,
+            clk as usize,
+            &mut ts as *mut Timespec as usize,
+        )
+    };
+    sys::cvt(ret).map(|_| ts)
+}
