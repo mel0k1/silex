@@ -249,9 +249,7 @@ fn pivot_main() -> ! {
         process::exit(1)
     }
     let _ = io::write(io::STDOUT, b"pivot mount ok\n");
-    if fs::mkdir(b"/new/old\0", 0o755).is_err() {
-        die(b"aetheris: pivot: mkdir /new/old failed\n");
-    }
+    let _ = fs::mkdir(b"/new/old\0", 0o755);
     if fs::chdir(b"/new\0").is_err() {
         die(b"aetheris: pivot: chdir /new failed\n");
     }
