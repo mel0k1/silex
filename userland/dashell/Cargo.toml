@@ -1,0 +1,22 @@
+[package]
+name = "dashell"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Silex shell, built on kurogane"
+
+[workspace]
+
+[[bin]]
+name = "dashell"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+kurogane = { path = "../kurogane" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
