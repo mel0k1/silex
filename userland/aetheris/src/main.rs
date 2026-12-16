@@ -29,8 +29,9 @@ extern "C" fn on_usr1(_: i32) {
 }
 
 fn rust_main() -> ! {
-    let args = unsafe { Args::from_sp(INIT_RSP.load(Ordering::Relaxed)) };
     banner();
+    let args = unsafe { Args::from_sp(INIT_RSP.load(Ordering::Relaxed)) };
+    let _ = io::write(io::STDOUT, b"args ok\n");
     if unsafe { args.has(b"smoke-child") } {
         io::write(io::STDOUT, b"exec ok\n").ok();
         process::exit(7);
@@ -41,6 +42,7 @@ fn rust_main() -> ! {
     if unsafe { args.has(b"--init-test") } {
         init_test();
     }
+    print_num(b"pid ", process::getpid() as u64, b"\n");
     if process::getpid() == 1 {
         init_main();
     }
@@ -118,6 +120,7 @@ fn init_test() -> ! {
     mounts();
     init_checks();
     let _ = io::write(io::STDOUT, b"init ok\n");
+    time::nanosleep(&Timespec::from_millis(300)).ok();
     process::exit(0)
 }
 
@@ -127,6 +130,7 @@ fn init_main() -> ! {
     if cmdline_has(b"silex-test") {
         init_checks();
         let _ = io::write(io::STDOUT, b"init ok\n");
+        time::nanosleep(&Timespec::from_millis(300)).ok();
         process::exit(0)
     }
     shell_loop()
