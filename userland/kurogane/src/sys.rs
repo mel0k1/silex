@@ -9,12 +9,21 @@ pub mod nr {
     pub const WRITE: usize = 1;
     pub const OPEN: usize = 2;
     pub const CLOSE: usize = 3;
+    pub const RT_SIGACTION: usize = 13;
+    pub const RT_SIGPROCMASK: usize = 14;
+    pub const NANOSLEEP: usize = 35;
     pub const GETPID: usize = 39;
     pub const FORK: usize = 57;
     pub const EXECVE: usize = 59;
     pub const EXIT: usize = 60;
     pub const WAIT4: usize = 61;
+    pub const KILL: usize = 62;
+    pub const CHDIR: usize = 80;
     pub const GETPPID: usize = 110;
+    pub const CHROOT: usize = 161;
+    pub const MOUNT: usize = 165;
+    pub const UMOUNT2: usize = 166;
+    pub const GETDENTS64: usize = 217;
     pub const EXIT_GROUP: usize = 231;
 }
 
@@ -52,6 +61,23 @@ pub unsafe fn syscall1(n: usize, a1: usize) -> Raw {
 }
 
 #[inline]
+pub unsafe fn syscall2(n: usize, a1: usize, a2: usize) -> Raw {
+    let ret: Raw;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") n as Raw => ret,
+            inlateout("rdi") a1 as Raw => _,
+            inlateout("rsi") a2 as Raw => _,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[inline]
 pub unsafe fn syscall3(n: usize, a1: usize, a2: usize, a3: usize) -> Raw {
     let ret: Raw;
     unsafe {
@@ -80,6 +106,26 @@ pub unsafe fn syscall4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> 
             inlateout("rsi") a2 as Raw => _,
             inlateout("rdx") a3 as Raw => _,
             inlateout("r10") a4 as Raw => _,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[inline]
+pub unsafe fn syscall5(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> Raw {
+    let ret: Raw;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") n as Raw => ret,
+            inlateout("rdi") a1 as Raw => _,
+            inlateout("rsi") a2 as Raw => _,
+            inlateout("rdx") a3 as Raw => _,
+            inlateout("r10") a4 as Raw => _,
+            inlateout("r8") a5 as Raw => _,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack)
