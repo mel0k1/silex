@@ -3,12 +3,14 @@
 
 use core::arch::global_asm;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use core::ptr::{addr_of, addr_of_mut};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use kurogane::env::Args;
 use kurogane::fs;
 use kurogane::io::{self, Fd};
 use kurogane::process;
 use kurogane::signal::{self, SigAction};
+use kurogane::termios;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -21,6 +23,7 @@ const STAGE_MAX: usize = 16;
 const WORDS_MAX: usize = 40;
 const ENV_MAX: usize = 32;
 const ENT_MAX: usize = 128;
+const HIST_MAX: usize = 32;
 
 global_asm!(
     ".globl _start",
@@ -33,9 +36,16 @@ global_asm!(
 
 static INIT_RSP: AtomicUsize = AtomicUsize::new(0);
 static LAST_STATUS: AtomicI32 = AtomicI32::new(0);
+static SIGINT_FLAG: AtomicBool = AtomicBool::new(false);
+static MAIN_PID: AtomicU32 = AtomicU32::new(0);
+static RAW_ON: AtomicBool = AtomicBool::new(false);
+static TTY_SAVED: AtomicBool = AtomicBool::new(false);
+static mut SAVED_T: Option<termios::Termios> = None;
+static mut ED: Editor = Editor::new();
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
+    tty_restore();
     process::exit(101)
 }
 
@@ -590,7 +600,7 @@ fn builtin_run(name: &[u8], words: &[&[u8]], env: &mut Env) -> i32 {
         } else {
             LAST_STATUS.load(Ordering::Relaxed)
         };
-        process::exit(code & 0xff)
+        shell_exit(code & 0xff)
     } else {
         0
     }
@@ -780,6 +790,18 @@ fn run_stage(t: &Toks, st: &Stage, env: &mut Env, tb: &[u8]) -> i32 {
 }
 
 fn run_command(t: &Toks, cmd: &Cmd, env: &mut Env, tb: &[u8]) -> i32 {
+    let was_raw = RAW_ON.swap(false, Ordering::Relaxed);
+    if was_raw {
+        tty_apply_saved();
+    }
+    let code = run_command_inner(t, cmd, env, tb);
+    if was_raw {
+        tty_apply_raw();
+    }
+    code
+}
+
+fn run_command_inner(t: &Toks, cmd: &Cmd, env: &mut Env, tb: &[u8]) -> i32 {
     if cmd.n == 0 {
         return 0;
     }
@@ -860,9 +882,16 @@ fn run_command(t: &Toks, cmd: &Cmd, env: &mut Env, tb: &[u8]) -> i32 {
         let mut code = 0;
         let mut j = 0;
         while j < npids {
-            if let Ok((_, st)) = process::wait4(pids[j], 0) {
-                if j + 1 == npids {
-                    code = status_code(st);
+            loop {
+                match process::wait4(pids[j], 0) {
+                    Ok((_, st)) => {
+                        if j + 1 == npids {
+                            code = status_code(st);
+                        }
+                        break;
+                    }
+                    Err(e) if e.0 == 4 => continue,
+                    Err(_) => break,
                 }
             }
             j += 1;
@@ -967,6 +996,415 @@ fn read_line(buf: &mut [u8]) -> Option<usize> {
     }
 }
 
+extern "C" fn on_sigint(_: i32) {
+    SIGINT_FLAG.store(true, Ordering::Relaxed);
+}
+
+struct Hist {
+    lines: [[u8; LINE_MAX]; HIST_MAX],
+    lens: [usize; HIST_MAX],
+    n: usize,
+    head: usize,
+}
+
+impl Hist {
+    const fn new() -> Hist {
+        Hist {
+            lines: [[0; LINE_MAX]; HIST_MAX],
+            lens: [0; HIST_MAX],
+            n: 0,
+            head: 0,
+        }
+    }
+
+    fn push(&mut self, line: &[u8]) {
+        if line.is_empty() {
+            return;
+        }
+        let l = line.len().min(LINE_MAX);
+        self.lines[self.head][..l].copy_from_slice(&line[..l]);
+        self.lens[self.head] = l;
+        self.head = (self.head + 1) % HIST_MAX;
+        if self.n < HIST_MAX {
+            self.n += 1;
+        }
+    }
+
+    fn get(&self, back: usize) -> &[u8] {
+        if back >= self.n {
+            return b"";
+        }
+        let idx = (self.head + HIST_MAX - 1 - back) % HIST_MAX;
+        &self.lines[idx][..self.lens[idx]]
+    }
+}
+
+struct Editor {
+    buf: [u8; LINE_MAX],
+    len: usize,
+    cur: usize,
+    hist: Hist,
+    hist_pos: usize,
+    saved_line: [u8; LINE_MAX],
+    saved_len: usize,
+}
+
+impl Editor {
+    const fn new() -> Editor {
+        Editor {
+            buf: [0; LINE_MAX],
+            len: 0,
+            cur: 0,
+            hist: Hist::new(),
+            hist_pos: 0,
+            saved_line: [0; LINE_MAX],
+            saved_len: 0,
+        }
+    }
+
+    fn draw(&self) {
+        out(b"\r");
+        out(b"$ ");
+        out(&self.buf[..self.len]);
+        out(b"\x1b[K");
+        let mut back = self.len - self.cur;
+        while back > 0 {
+            out(b"\x1b[D");
+            back -= 1;
+        }
+    }
+
+    fn set_line(&mut self, line: &[u8]) {
+        self.len = line.len().min(LINE_MAX);
+        self.buf[..self.len].copy_from_slice(&line[..self.len]);
+        self.cur = self.len;
+        self.draw();
+    }
+
+    fn insert(&mut self, c: u8) {
+        if self.len >= LINE_MAX {
+            return;
+        }
+        let at_end = self.cur == self.len;
+        if !at_end {
+            self.buf.copy_within(self.cur..self.len, self.cur + 1);
+        }
+        self.buf[self.cur] = c;
+        self.cur += 1;
+        self.len += 1;
+        if at_end {
+            out(&self.buf[self.len - 1..self.len]);
+        } else {
+            self.draw();
+        }
+    }
+
+    fn backspace(&mut self) {
+        if self.cur == 0 {
+            return;
+        }
+        if self.cur == self.len {
+            self.cur -= 1;
+            self.len -= 1;
+            out(b"\x08 \x08");
+        } else {
+            self.buf.copy_within(self.cur..self.len, self.cur - 1);
+            self.cur -= 1;
+            self.len -= 1;
+            self.draw();
+        }
+    }
+
+    fn del_under(&mut self) {
+        if self.cur >= self.len {
+            return;
+        }
+        self.buf.copy_within(self.cur + 1..self.len, self.cur);
+        self.len -= 1;
+        self.draw();
+    }
+
+    fn kill_line(&mut self) {
+        self.len = 0;
+        self.cur = 0;
+        out(b"\r");
+        out(b"$ ");
+        out(b"\x1b[K");
+    }
+
+    fn kill_word(&mut self) {
+        let mut i = self.cur;
+        while i > 0 && self.buf[i - 1] == b' ' {
+            i -= 1;
+        }
+        while i > 0 && self.buf[i - 1] != b' ' {
+            i -= 1;
+        }
+        if i == self.cur {
+            return;
+        }
+        self.buf.copy_within(self.cur..self.len, i);
+        self.len -= self.cur - i;
+        self.cur = i;
+        self.draw();
+    }
+
+    fn left(&mut self) {
+        if self.cur > 0 {
+            self.cur -= 1;
+            self.draw();
+        }
+    }
+
+    fn right(&mut self) {
+        if self.cur < self.len {
+            self.cur += 1;
+            self.draw();
+        }
+    }
+
+    fn home(&mut self) {
+        self.cur = 0;
+        self.draw();
+    }
+
+    fn end(&mut self) {
+        self.cur = self.len;
+        self.draw();
+    }
+
+    fn hist_prev(&mut self) {
+        if self.hist_pos >= self.hist.n {
+            return;
+        }
+        if self.hist_pos == 0 {
+            self.saved_len = self.len;
+            self.saved_line[..self.len].copy_from_slice(&self.buf[..self.len]);
+        }
+        self.hist_pos += 1;
+        let mut tmp = [0u8; LINE_MAX];
+        let src = self.hist.get(self.hist_pos - 1);
+        let l = src.len();
+        tmp[..l].copy_from_slice(src);
+        self.set_line(&tmp[..l]);
+    }
+
+    fn hist_next(&mut self) {
+        if self.hist_pos == 0 {
+            return;
+        }
+        self.hist_pos -= 1;
+        let mut tmp = [0u8; LINE_MAX];
+        let l = if self.hist_pos == 0 {
+            let l = self.saved_len;
+            tmp[..l].copy_from_slice(&self.saved_line[..l]);
+            l
+        } else {
+            let src = self.hist.get(self.hist_pos - 1);
+            let l = src.len();
+            tmp[..l].copy_from_slice(src);
+            l
+        };
+        self.set_line(&tmp[..l]);
+    }
+
+    fn commit(&mut self) -> usize {
+        let l = self.len;
+        if l > 0 {
+            self.hist.push(&self.buf[..l]);
+        }
+        self.len = 0;
+        self.cur = 0;
+        self.hist_pos = 0;
+        l
+    }
+
+    fn esc_byte(&mut self, esc: &mut [u8; 4], esc_len: &mut usize, c: u8) {
+        if *esc_len >= 4 {
+            *esc_len = 0;
+            return;
+        }
+        esc[*esc_len] = c;
+        *esc_len += 1;
+        if *esc_len == 2 {
+            if esc[1] != b'[' && esc[1] != b'O' {
+                *esc_len = 0;
+            }
+            return;
+        }
+        if esc[1] == b'O' {
+            match esc[2] {
+                b'A' => self.hist_prev(),
+                b'B' => self.hist_next(),
+                b'C' => self.right(),
+                b'D' => self.left(),
+                b'H' => self.home(),
+                b'F' => self.end(),
+                _ => {}
+            }
+            *esc_len = 0;
+            return;
+        }
+        if esc[2].is_ascii_digit() {
+            if c == b'~' {
+                match esc[2] {
+                    b'1' => self.home(),
+                    b'3' => self.del_under(),
+                    b'4' => self.end(),
+                    _ => {}
+                }
+                *esc_len = 0;
+            } else if *esc_len >= 4 {
+                *esc_len = 0;
+            }
+            return;
+        }
+        match esc[2] {
+            b'A' => self.hist_prev(),
+            b'B' => self.hist_next(),
+            b'C' => self.right(),
+            b'D' => self.left(),
+            b'H' => self.home(),
+            b'F' => self.end(),
+            _ => {}
+        }
+        *esc_len = 0;
+    }
+
+    fn read_line_interactive(&mut self) -> Option<usize> {
+        SIGINT_FLAG.store(false, Ordering::Relaxed);
+        self.len = 0;
+        self.cur = 0;
+        self.hist_pos = 0;
+        self.draw();
+        let mut esc = [0u8; 4];
+        let mut esc_len = 0usize;
+        let mut chunk = [0u8; 32];
+        loop {
+            match io::read(io::Fd(0), &mut chunk) {
+                Ok(0) => {
+                    out(b"\n");
+                    return if self.len == 0 { None } else { Some(self.commit()) };
+                }
+                Err(e) => {
+                    if e.0 == 4 {
+                        if SIGINT_FLAG.swap(false, Ordering::Relaxed) {
+                            out(b"^C\n");
+                            return Some(0);
+                        }
+                        continue;
+                    }
+                    if e.0 == 5 {
+                        out(b"\n");
+                        return if self.len == 0 { None } else { Some(self.commit()) };
+                    }
+                    out(b"dashell: read: ");
+                    out(e.name().as_bytes());
+                    out(b"\n");
+                    return None;
+                }
+                Ok(n) => {
+                    let mut i = 0;
+                    while i < n {
+                        let c = chunk[i];
+                        i += 1;
+                        if esc_len > 0 {
+                            self.esc_byte(&mut esc, &mut esc_len, c);
+                            continue;
+                        }
+                        match c {
+                            0x1b => {
+                                esc[0] = 0x1b;
+                                esc_len = 1;
+                            }
+                            b'\n' | b'\r' => {
+                                out(b"\n");
+                                return Some(self.commit());
+                            }
+                            0x7f | 0x08 => self.backspace(),
+                            0x01 => self.home(),
+                            0x05 => self.end(),
+                            0x04 => {
+                                if self.len == 0 {
+                                    out(b"\n");
+                                    return None;
+                                }
+                                self.del_under();
+                            }
+                            0x15 => self.kill_line(),
+                            0x17 => self.kill_word(),
+                            0x03 => {
+                                out(b"^C\n");
+                                return Some(0);
+                            }
+                            b'\t' => {}
+                            0x20..=0x7e => self.insert(c),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn tty_apply_raw() {
+    let t = unsafe { addr_of!(SAVED_T).read() };
+    if let Some(t) = t {
+        let mut r = t;
+        r.iflag &= !(termios::BRKINT
+            | termios::PARMRK
+            | termios::ISTRIP
+            | termios::INLCR
+            | termios::IGNCR
+            | termios::ICRNL
+            | termios::IXON);
+        r.lflag &= !(termios::ECHO | termios::ECHONL | termios::ICANON | termios::IEXTEN);
+        r.cc[termios::VMIN] = 1;
+        r.cc[termios::VTIME] = 0;
+        let _ = termios::tcsetattr(io::Fd(0), termios::TCSETSW, &r);
+        RAW_ON.store(true, Ordering::Relaxed);
+    }
+}
+
+fn tty_apply_saved() {
+    if process::getpid() != MAIN_PID.load(Ordering::Relaxed) {
+        return;
+    }
+    let t = unsafe { addr_of!(SAVED_T).read() };
+    if let Some(t) = t {
+        let _ = termios::tcsetattr(io::Fd(0), termios::TCSETSW, &t);
+        RAW_ON.store(false, Ordering::Relaxed);
+    }
+}
+
+fn tty_setup() {
+    if !(termios::isatty(io::Fd(0)) && termios::isatty(io::Fd(1))) {
+        return;
+    }
+    MAIN_PID.store(process::getpid(), Ordering::Relaxed);
+    let _ = process::setsid();
+    unsafe { termios::ioctl(io::Fd(0), termios::TIOCSCTTY, 0) }.ok();
+    if let Ok(t) = termios::tcgetattr(io::Fd(0)) {
+        unsafe { addr_of_mut!(SAVED_T).write(Some(t)) };
+        TTY_SAVED.store(true, Ordering::Relaxed);
+        tty_apply_raw();
+    }
+    unsafe { signal::sigaction(signal::SIGINT, &SigAction::new(on_sigint, 0), None) }.ok();
+}
+
+fn tty_restore() {
+    if TTY_SAVED.swap(false, Ordering::Relaxed) {
+        RAW_ON.store(false, Ordering::Relaxed);
+        tty_apply_saved();
+    }
+}
+
+fn shell_exit(code: i32) -> ! {
+    tty_restore();
+    process::exit(code)
+}
+
 fn rust_main() -> ! {
     let args = unsafe { Args::from_sp(INIT_RSP.load(Ordering::Relaxed)) };
     let mut env = Env::new(&args);
@@ -981,16 +1419,28 @@ fn rust_main() -> ! {
         let code = LAST_STATUS.load(Ordering::Relaxed);
         process::exit(code & 0xff)
     }
+    let interactive = termios::isatty(io::Fd(0)) && termios::isatty(io::Fd(1));
+    if interactive {
+        tty_setup();
+    }
     loop {
-        out(b"$ ");
-        match read_line(&mut line) {
-            None => {
-                out(b"\n");
-                let code = LAST_STATUS.load(Ordering::Relaxed);
-                process::exit(code & 0xff)
-            }
-            Some(n) => {
-                run_line(&line[..n], &mut env, &mut tb);
+        if interactive {
+            let ed = unsafe { &mut *addr_of_mut!(ED) };
+            let n = match ed.read_line_interactive() {
+                None => shell_exit(LAST_STATUS.load(Ordering::Relaxed) & 0xff),
+                Some(n) => n,
+            };
+            run_line(&ed.buf[..n], &mut env, &mut tb);
+        } else {
+            out(b"$ ");
+            match read_line(&mut line) {
+                None => {
+                    out(b"\n");
+                    shell_exit(LAST_STATUS.load(Ordering::Relaxed) & 0xff)
+                }
+                Some(n) => {
+                    run_line(&line[..n], &mut env, &mut tb);
+                }
             }
         }
     }

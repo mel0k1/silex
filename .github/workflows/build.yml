@@ -75,6 +75,17 @@ jobs:
           $D -c 'echo x > /tmp/dashell-ci; cat < /tmp/dashell-ci' | grep -q '^x$'
           $D -c 'false; echo status=$?' | grep -q 'status=1'
           $D -c 'export FOO=bar; echo v=$FOO' | grep -q 'v=bar'
+      - name: dashell interactive smoke
+        working-directory: userland/dashell
+        run: |
+          D=./target/x86_64-unknown-none/release/dashell
+          ( sleep 1; printf 'echo rawok\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q '^rawok'
+          C=$( ( sleep 1; printf 'version\r'; sleep 1; printf '\033[A\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -c '^dashell ' )
+          test "$C" -eq 2
+          ( sleep 1; printf 'echo ax\177b\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q '^ab'
+          ( sleep 1; printf 'echo AB\001\033[C\033[C\033[C\033[C\033[CX\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q '^XAB'
+          ( sleep 1; printf 'echo hello\025echo bye\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q '^bye'
+          ( sleep 1; printf '\003'; sleep 1; printf 'echo after\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q '^after'
 
   boot-smoke:
     runs-on: ubuntu-latest
