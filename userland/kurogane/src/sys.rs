@@ -1,0 +1,97 @@
+use core::arch::asm;
+
+use crate::errno::Errno;
+
+pub type Raw = isize;
+
+pub mod nr {
+    pub const READ: usize = 0;
+    pub const WRITE: usize = 1;
+    pub const OPEN: usize = 2;
+    pub const CLOSE: usize = 3;
+    pub const GETPID: usize = 39;
+    pub const FORK: usize = 57;
+    pub const EXECVE: usize = 59;
+    pub const EXIT: usize = 60;
+    pub const WAIT4: usize = 61;
+    pub const GETPPID: usize = 110;
+    pub const EXIT_GROUP: usize = 231;
+}
+
+pub const ERRNO_MAX: Raw = -4095;
+
+#[inline]
+pub unsafe fn syscall0(n: usize) -> Raw {
+    let ret: Raw;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") n as Raw => ret,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[inline]
+pub unsafe fn syscall1(n: usize, a1: usize) -> Raw {
+    let ret: Raw;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") n as Raw => ret,
+            inlateout("rdi") a1 as Raw => _,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[inline]
+pub unsafe fn syscall3(n: usize, a1: usize, a2: usize, a3: usize) -> Raw {
+    let ret: Raw;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") n as Raw => ret,
+            inlateout("rdi") a1 as Raw => _,
+            inlateout("rsi") a2 as Raw => _,
+            inlateout("rdx") a3 as Raw => _,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[inline]
+pub unsafe fn syscall4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> Raw {
+    let ret: Raw;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") n as Raw => ret,
+            inlateout("rdi") a1 as Raw => _,
+            inlateout("rsi") a2 as Raw => _,
+            inlateout("rdx") a3 as Raw => _,
+            inlateout("r10") a4 as Raw => _,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+pub fn cvt(ret: Raw) -> Result<usize, Errno> {
+    if ret < 0 && ret >= ERRNO_MAX {
+        Err(Errno((-ret) as u32))
+    } else {
+        Ok(ret as usize)
+    }
+}

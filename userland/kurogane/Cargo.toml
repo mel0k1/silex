@@ -1,0 +1,11 @@
+[package]
+name = "kurogane"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Silex userland base: Linux ABI syscalls from Rust, no libc"
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
