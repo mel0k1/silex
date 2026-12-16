@@ -58,3 +58,25 @@ jobs:
       - name: userland smoke
         working-directory: userland/aetheris
         run: ./target/x86_64-unknown-none/release/aetheris --smoke
+      - name: userland init test
+        working-directory: userland/aetheris
+        run: ./target/x86_64-unknown-none/release/aetheris --init-test
+
+  boot-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-11
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            userland/aetheris -> target
+      - name: install deps
+        run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 cpio
+      - name: boot smoke
+        run: TIMEOUT=120 scripts/silex-boot.sh --test
