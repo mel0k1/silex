@@ -42,11 +42,16 @@ printf 'PIVOT_EXT4_ROOT_OK=1\n' > "$ROOT_SRC/rootfs.marker"
 cat > "$ROOT_SRC/init" <<'EOF'
 #!/bin/sh
 export PATH=/bin
-mount -t proc proc /proc
 echo "NEW_ROOT_PWD=$(pwd)"
-echo "NEW_ROOT_CMDLINE=$(cat /proc/cmdline)"
-cat /rootfs.marker
-poweroff -f
+echo "M_PATH=$PATH"
+/bin/busybox mount -t proc proc /proc && echo M2_OK || echo M2_FAIL
+/bin/busybox ls -l /bin
+echo M3_SYMLINK_EXEC
+/bin/mount -t proc proc /proc && echo M3_OK || echo M3_FAIL
+echo M4_PATH_EXEC
+mount -t proc proc /proc && echo M4_OK || echo M4_FAIL
+/bin/busybox cat /rootfs.marker
+/bin/busybox poweroff -f
 EOF
 chmod 755 "$ROOT_SRC/init"
 
@@ -79,5 +84,6 @@ grep -q 'pivot mount ok' "$LOG" || { echo "FAIL: ext4 mount by init failed" >&2;
 grep -q 'pivot ok' "$LOG" || { echo "FAIL: pivot_root failed" >&2; exit 1; }
 grep -q 'pivot exec' "$LOG" || { echo "FAIL: exec from new root missing" >&2; exit 1; }
 grep -q 'NEW_ROOT_PWD=/' "$LOG" || { echo "FAIL: cwd after pivot is not /" >&2; exit 1; }
+grep -q 'M2_OK' "$LOG" || { echo "FAIL: busybox direct exec from ext4 root failed" >&2; exit 1; }
 grep -q 'PIVOT_EXT4_ROOT_OK=1' "$LOG" || { echo "FAIL: marker from ext4 rootfs not seen" >&2; exit 1; }
 echo "PASS: pivot_root into ext4 NVMe rootfs, /init executed from disk"
