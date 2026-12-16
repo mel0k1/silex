@@ -73,7 +73,7 @@ chmod 755 "$WORK/cpio/init"
 # 3. boot under TCG with initramfs + NVMe disk
 LOG="$DIR/pivot.log"
 rm -f "$LOG"
-(sleep 40; printf 'version\necho ROOT_LISTING: /*\necho BIN_LISTING: /bin/*\necho BIN_CD:; cd /bin; echo *\nexit\n') | timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
+( i=0; while [ $i -lt 150 ] && ! grep -q 'pivot exec' "$LOG" 2>/dev/null; do sleep 2; i=$((i+1)); done; printf 'version\necho ROOT_LISTING: /*\necho BIN_LISTING: /bin/*\necho BIN_CD:; cd /bin; echo *\nexit\n' ) | timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
     -machine q35 -accel tcg -cpu max -smp "$SMP" -m "$MEM" \
     -display none -monitor none -serial stdio -no-reboot -nic none \
     -device isa-debug-exit,iobase=0xf4,iosize=4 \
