@@ -116,11 +116,29 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     (0..=hay.len() - needle.len()).any(|i| &hay[i..i + needle.len()] == needle)
 }
 
+fn rdtsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+    ((hi as u64) << 32) | lo as u64
+}
+
+fn flush_delay() {
+    let t0 = rdtsc();
+    let mut i = 0;
+    while i < 20_000_000 {
+        if rdtsc().wrapping_sub(t0) > 50_000_000 {
+            break;
+        }
+        i += 1;
+    }
+}
+
 fn init_test() -> ! {
     mounts();
     init_checks();
     let _ = io::write(io::STDOUT, b"init ok\n");
-    time::nanosleep(&Timespec::from_millis(300)).ok();
+    flush_delay();
     process::exit(0)
 }
 
@@ -130,7 +148,7 @@ fn init_main() -> ! {
     if cmdline_has(b"silex-test") {
         init_checks();
         let _ = io::write(io::STDOUT, b"init ok\n");
-        time::nanosleep(&Timespec::from_millis(300)).ok();
+        flush_delay();
         process::exit(0)
     }
     shell_loop()
@@ -305,11 +323,13 @@ fn fail(stage: &[u8]) -> ! {
     let _ = io::write(io::STDERR, b"smoke fail: ");
     let _ = io::write(io::STDERR, stage);
     let _ = io::write(io::STDERR, b"\n");
+    flush_delay();
     process::exit(1)
 }
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
     let _ = io::write(io::STDERR, b"aetheris panic\n");
+    flush_delay();
     process::exit(101)
 }
