@@ -14,6 +14,8 @@ if [[ -z ${FERRITE:-} ]]; then
 fi
 (cd userland/aetheris && cargo build --release)
 AETHERIS=userland/aetheris/target/x86_64-unknown-none/release/aetheris
+(cd userland/dashell && cargo build --release)
+DASHELL=userland/dashell/target/x86_64-unknown-none/release/dashell
 mkdir -p build
 vm=$(mktemp -d build/silex-boot.XXXXXXXX)
 trap 'rm -rf -- "$vm"' EXIT
@@ -24,7 +26,9 @@ if [[ $mode = --shell || $mode = --shell-test ]]; then
     bb=$(command -v busybox || true)
     [[ -n $bb ]] || { echo "busybox not found on host" >&2; exit 2; }
     cp "$bb" "$vm/root/bin/busybox"
-    ln -s busybox "$vm/root/bin/sh"
+    for a in poweroff ls cat; do ln -s busybox "$vm/root/bin/$a"; done
+    cp "$DASHELL" "$vm/root/bin/sh"
+    chmod 755 "$vm/root/bin/sh"
 fi
 (cd "$vm/root"; find . | sort | cpio -o -H newc -R 0:0 --quiet) > "$vm/root.cpio"
 args=(-machine q35 -accel tcg -cpu max -smp "${SMP:-2}" -m "${MEM:-1G}" -vga std
@@ -47,9 +51,10 @@ if [[ $mode = --test ]]; then
     grep -q 'init ok' "$vm/serial.log"
     grep -q 'init exited with status 0x0' "$vm/serial.log"
 elif [[ $mode = --shell-test ]]; then
-    printf 'echo SHELL_BOOT_OK\nexit\npoweroff -f\n' | timeout -k 2 "${TIMEOUT:-150}" qemu-system-x86_64 "${args[@]}" \
+    printf 'version\necho SHELL_BOOT_OK\nexit\npoweroff -f\n' | timeout -k 2 "${TIMEOUT:-150}" qemu-system-x86_64 "${args[@]}" \
         -append 'console=ttyS0' > "$vm/serial.log" 2>&1 || rc=$?
     cat "$vm/serial.log"
+    grep -q 'dashell 0.1.0' "$vm/serial.log"
     grep -q 'SHELL_BOOT_OK' "$vm/serial.log"
     grep -q 'aetheris: shell exited, respawning' "$vm/serial.log"
 else
