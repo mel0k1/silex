@@ -77,6 +77,27 @@ jobs:
             . -> target
             userland/aetheris -> target
       - name: install deps
-        run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 cpio
+        run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 cpio busybox-static
       - name: boot smoke
         run: TIMEOUT=120 scripts/silex-boot.sh --test
+      - name: shell boot smoke
+        run: TIMEOUT=150 scripts/silex-boot.sh --shell-test
+
+  boot-pivot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-11
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            userland/aetheris -> target
+      - name: install deps
+        run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 cpio busybox-static e2fsprogs
+      - name: pivot root smoke
+        run: TIMEOUT=300 scripts/pivot-root-smoke.sh
