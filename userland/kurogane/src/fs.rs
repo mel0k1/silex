@@ -1,0 +1,33 @@
+use crate::errno::Errno;
+use crate::sys::{self, nr};
+
+pub fn mount(src: &[u8], target: &[u8], fstype: &[u8], flags: u64, data: &[u8]) -> Result<(), Errno> {
+    let srcp = if src.is_empty() { 0 } else { src.as_ptr() as usize };
+    let datap = if data.is_empty() { 0 } else { data.as_ptr() as usize };
+    let ret = unsafe {
+        sys::syscall5(
+            nr::MOUNT,
+            srcp,
+            target.as_ptr() as usize,
+            fstype.as_ptr() as usize,
+            flags as usize,
+            datap,
+        )
+    };
+    sys::cvt(ret).map(|_| ())
+}
+
+pub fn umount2(target: &[u8], flags: i32) -> Result<(), Errno> {
+    let ret = unsafe { sys::syscall2(nr::UMOUNT2, target.as_ptr() as usize, flags as usize) };
+    sys::cvt(ret).map(|_| ())
+}
+
+pub fn chdir(path: &[u8]) -> Result<(), Errno> {
+    let ret = unsafe { sys::syscall1(nr::CHDIR, path.as_ptr() as usize) };
+    sys::cvt(ret).map(|_| ())
+}
+
+pub fn chroot(path: &[u8]) -> Result<(), Errno> {
+    let ret = unsafe { sys::syscall1(nr::CHROOT, path.as_ptr() as usize) };
+    sys::cvt(ret).map(|_| ())
+}
