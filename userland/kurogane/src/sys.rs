@@ -14,12 +14,15 @@ pub mod nr {
     pub const NANOSLEEP: usize = 35;
     pub const CLOCK_GETTIME: usize = 228;
     pub const GETPID: usize = 39;
+    pub const PIPE: usize = 22;
+    pub const DUP2: usize = 33;
     pub const FORK: usize = 57;
     pub const EXECVE: usize = 59;
     pub const EXIT: usize = 60;
     pub const WAIT4: usize = 61;
     pub const KILL: usize = 62;
     pub const CHDIR: usize = 80;
+    pub const GETCWD: usize = 79;
     pub const MKDIR: usize = 83;
     pub const GETPPID: usize = 110;
     pub const PIVOT_ROOT: usize = 155;

@@ -27,6 +27,11 @@ pub fn chdir(path: &[u8]) -> Result<(), Errno> {
     sys::cvt(ret).map(|_| ())
 }
 
+pub fn getcwd(buf: &mut [u8]) -> Result<usize, Errno> {
+    let ret = unsafe { sys::syscall2(nr::GETCWD, buf.as_mut_ptr() as usize, buf.len()) };
+    sys::cvt(ret)
+}
+
 pub fn mkdir(path: &[u8], mode: u32) -> Result<(), Errno> {
     let ret = unsafe { sys::syscall2(nr::MKDIR, path.as_ptr() as usize, mode as usize) };
     sys::cvt(ret).map(|_| ())

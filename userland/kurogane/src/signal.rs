@@ -5,6 +5,7 @@ use crate::sys::{self, nr};
 
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
 pub const SIGKILL: i32 = 9;
 pub const SIGUSR1: i32 = 10;
 pub const SIGUSR2: i32 = 12;
@@ -60,6 +61,15 @@ impl SigAction {
     pub fn ign() -> SigAction {
         SigAction {
             handler: SIG_IGN,
+            flags: SA_RESTORER,
+            restorer: __kurogane_sigreturn as unsafe extern "C" fn() as usize,
+            mask: 0,
+        }
+    }
+
+    pub fn dfl() -> SigAction {
+        SigAction {
+            handler: SIG_DFL,
             flags: SA_RESTORER,
             restorer: __kurogane_sigreturn as unsafe extern "C" fn() as usize,
             mask: 0,
