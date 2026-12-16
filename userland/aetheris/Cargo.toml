@@ -1,0 +1,22 @@
+[package]
+name = "aetheris"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Silex init, built on kurogane"
+
+[workspace]
+
+[[bin]]
+name = "aetheris"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+kurogane = { path = "../kurogane" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
