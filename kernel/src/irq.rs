@@ -14,6 +14,13 @@ const X2APIC_SVR: u32 = 0x80F;
 const X2APIC_ICR: u32 = 0x830;
 const X2APIC_LVT_TIMER: u32 = 0x832;
 const X2APIC_ID: u32 = 0x802;
+const X2APIC_TIMER_INIT: u32 = 0x838;
+const X2APIC_TIMER_CUR: u32 = 0x839;
+const X2APIC_TIMER_DIV: u32 = 0x83E;
+
+pub const PERIODIC_TICK_NS: u64 = 4_000_000;
+static TIMER_DEADLINE_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+static PERIODIC_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 static mut IOAPIC: u64 = 0;
 
@@ -47,9 +54,46 @@ pub fn init_local() {
         }
         wrmsr(0x828, 0); 
         wrmsr(X2APIC_SVR, 0x100 | SPURIOUS_VEC as u64);
-        
-        wrmsr(X2APIC_LVT_TIMER, (0b10 << 17) | TIMER_VEC as u64);
-        wrmsr(MSR_TSC_DEADLINE, 0);
+        let force_periodic = crate::cmdline().split(' ').any(|a| a == "timer=periodic");
+        let (max_hv, hv_ebx, hv_ecx, hv_edx) = cpuid(0x4000_0000, 0);
+        let is_tcg = max_hv >= 0x4000_0000
+            && hv_ebx == u32::from_le_bytes(*b"TCGT")
+            && hv_ecx == u32::from_le_bytes(*b"CGTC")
+            && hv_edx == u32::from_le_bytes(*b"GTCG");
+        let (_, _, ecx1, _) = cpuid(1, 0);
+        let deadline_ok = !force_periodic && !is_tcg && ecx1 & (1 << 24) != 0;
+        TIMER_DEADLINE_MODE.store(deadline_ok, core::sync::atomic::Ordering::Release);
+        if deadline_ok {
+            wrmsr(X2APIC_LVT_TIMER, (0b10 << 17) | TIMER_VEC as u64);
+            wrmsr(MSR_TSC_DEADLINE, 0);
+        } else {
+            let ticks = PERIODIC_TICKS.load(core::sync::atomic::Ordering::Acquire);
+            let ticks = if ticks != 0 { ticks } else { calibrate_periodic() };
+            PERIODIC_TICKS.store(ticks, core::sync::atomic::Ordering::Release);
+            wrmsr(X2APIC_TIMER_DIV, 0xB);
+            wrmsr(X2APIC_LVT_TIMER, (1 << 16) | (0b01 << 17) | TIMER_VEC as u64);
+            wrmsr(X2APIC_TIMER_INIT, ticks as u64);
+            wrmsr(X2APIC_LVT_TIMER, (0b01 << 17) | TIMER_VEC as u64);
+        }
+    }
+}
+
+fn calibrate_periodic() -> u32 {
+    unsafe {
+        wrmsr(X2APIC_TIMER_DIV, 0xB);
+        wrmsr(X2APIC_LVT_TIMER, (1 << 16) | (0b01 << 17) | TIMER_VEC as u64);
+        wrmsr(X2APIC_TIMER_INIT, 0xFFFF_FFFF);
+        let khz = crate::time::tsc_khz().max(1);
+        let wait_tsc = khz.saturating_mul(40);
+        let t0 = crate::arch::cpu::rdtsc();
+        while crate::arch::cpu::rdtsc().wrapping_sub(t0) < wait_tsc {
+            core::hint::spin_loop();
+        }
+        let ccr = rdmsr(X2APIC_TIMER_CUR) as u32;
+        let elapsed = 0xFFFF_FFFFu32.wrapping_sub(ccr);
+        wrmsr(X2APIC_TIMER_INIT, 0);
+        let ticks = if elapsed >= 4_000 { elapsed / 10 } else { 0x4000_0000 };
+        ticks.clamp(1_000, 0x7FFF_FFFF)
     }
 }
 
@@ -197,7 +241,12 @@ pub fn route(gsi: u32) {
 #[inline]
 pub fn eoi() { unsafe { wrmsr(X2APIC_EOI, 0) } }
 
-pub fn set_deadline(tsc: u64) { unsafe { wrmsr(MSR_TSC_DEADLINE, tsc) } }
+pub fn set_deadline(tsc: u64) {
+    if !TIMER_DEADLINE_MODE.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    unsafe { wrmsr(MSR_TSC_DEADLINE, tsc) }
+}
 
 
 pub const MSI_FIRST: u8 = 56;
@@ -257,7 +306,11 @@ pub fn quiesce_all() {
     unsafe {
         outb(0x21, 0xff);
         outb(0xa1, 0xff);
-        wrmsr(MSR_TSC_DEADLINE, 0);
+        if TIMER_DEADLINE_MODE.load(core::sync::atomic::Ordering::Relaxed) {
+            wrmsr(MSR_TSC_DEADLINE, 0);
+        } else {
+            wrmsr(X2APIC_TIMER_INIT, 0);
+        }
         wrmsr(X2APIC_LVT_TIMER, (1 << 16) | TIMER_VEC as u64);
         if IOAPIC != 0 {
             let n = ((ioapic_read(1) >> 16) & 0xff) + 1;
