@@ -81,7 +81,8 @@ rm -f "$LOG"
     -device nvme,drive=nv0,serial=ferritepiv \
     -kernel "$KBIN" -initrd "$INITRD" \
     -append "console=ttyS0 silex-pivot pivotroot=/dev/nvme0n1 init=/init nvme.rw=SERIAL=ferritepiv" \
-    </dev/null > "$LOG" 2>&1 || true
+    </dev/null > "$LOG" 2>&1 || rc=$?
+echo "QEMU_RC=$rc"
 cat "$LOG"
 
 grep -q 'pivot mount ok' "$LOG" || { echo "FAIL: ext4 mount by init failed" >&2; exit 1; }
