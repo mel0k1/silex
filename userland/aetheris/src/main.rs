@@ -3,10 +3,12 @@
 
 use core::arch::global_asm;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use kurogane::env::Args;
 use kurogane::io::{self};
 use kurogane::process;
+use kurogane::signal::{self, SigAction};
+use kurogane::time::{self, Timespec};
 
 global_asm!(
     ".globl _start",
@@ -18,8 +20,13 @@ global_asm!(
 );
 
 static INIT_RSP: AtomicUsize = AtomicUsize::new(0);
+static SIGUSR1_SEEN: AtomicBool = AtomicBool::new(false);
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+extern "C" fn on_usr1(_: i32) {
+    SIGUSR1_SEEN.store(true, Ordering::SeqCst);
+}
 
 fn rust_main() -> ! {
     let args = unsafe { Args::from_sp(INIT_RSP.load(Ordering::Relaxed)) };
@@ -30,6 +37,12 @@ fn rust_main() -> ! {
     }
     if unsafe { args.has(b"--smoke") || args.has(b"smoke") } {
         smoke();
+    }
+    if unsafe { args.has(b"--init-test") } {
+        init_test();
+    }
+    if process::getpid() == 1 {
+        init_main();
     }
     process::exit(0)
 }
@@ -60,6 +73,178 @@ fn print_num(prefix: &[u8], v: u64, suffix: &[u8]) {
     let _ = io::write(io::STDOUT, suffix);
 }
 
+fn mounts() {
+    mount_one(b"proc\0", b"/proc\0");
+    mount_one(b"sysfs\0", b"/sys\0");
+    mount_one(b"devtmpfs\0", b"/dev\0");
+}
+
+fn mount_one(fstype: &[u8], target: &[u8]) {
+    let r = kurogane::fs::mount(fstype, target, fstype, 0, b"");
+    let name = &fstype[..fstype.len() - 1];
+    let _ = io::write(io::STDOUT, b"mount ");
+    let _ = io::write(io::STDOUT, name);
+    match r {
+        Ok(_) => {
+            let _ = io::write(io::STDOUT, b" ok\n");
+        }
+        Err(e) => {
+            let _ = io::write(io::STDOUT, b" fail ");
+            let _ = io::write(io::STDOUT, e.name().as_bytes());
+            let _ = io::write(io::STDOUT, b"\n");
+        }
+    }
+}
+
+fn cmdline_has(needle: &[u8]) -> bool {
+    let fd = match io::open(b"/proc/cmdline\0", io::O_RDONLY, 0) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut buf = [0u8; 512];
+    let n = io::read(fd, &mut buf).unwrap_or(0);
+    let _ = io::close(fd);
+    contains(&buf[..n], needle)
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false;
+    }
+    (0..=hay.len() - needle.len()).any(|i| &hay[i..i + needle.len()] == needle)
+}
+
+fn init_test() -> ! {
+    mounts();
+    init_checks();
+    let _ = io::write(io::STDOUT, b"init ok\n");
+    process::exit(0)
+}
+
+fn init_main() -> ! {
+    mounts();
+    ignore_boot_signals();
+    if cmdline_has(b"silex-test") {
+        init_checks();
+        let _ = io::write(io::STDOUT, b"init ok\n");
+        process::exit(0)
+    }
+    shell_loop()
+}
+
+fn ignore_boot_signals() {
+    let ign = SigAction::ign();
+    unsafe { signal::sigaction(signal::SIGHUP, &ign, None) }.ok();
+    unsafe { signal::sigaction(signal::SIGINT, &ign, None) }.ok();
+    unsafe { signal::sigaction(signal::SIGTERM, &ign, None) }.ok();
+}
+
+fn shell_loop() -> ! {
+    let shell = b"/bin/sh\0";
+    let a0 = b"sh\0";
+    let a1 = b"-i\0";
+    let e0 = b"HOME=/\0";
+    let e1 = b"TERM=linux\0";
+    let e2 = b"PATH=/bin\0";
+    loop {
+        let pid = match unsafe { process::fork() } {
+            Ok(0) => {
+                let argv: [*const u8; 3] = [a0.as_ptr(), a1.as_ptr(), core::ptr::null()];
+                let envp: [*const u8; 4] = [e0.as_ptr(), e1.as_ptr(), e2.as_ptr(), core::ptr::null()];
+                let _ = unsafe { process::execve(shell, &argv, &envp) };
+                let _ = io::write(io::STDERR, b"aetheris: cannot run /bin/sh\n");
+                process::exit(1);
+            }
+            Ok(p) => p as i32,
+            Err(_) => {
+                let _ = io::write(io::STDERR, b"aetheris: fork failed\n");
+                time::nanosleep(&Timespec::from_millis(1000)).ok();
+                continue;
+            }
+        };
+        loop {
+            match process::wait4(-1, 0) {
+                Ok((wp, _)) => {
+                    if wp == pid {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = io::write(io::STDOUT, b"aetheris: shell exited, respawning\n");
+    }
+}
+
+fn init_checks() {
+    signal_check();
+    sleep_check();
+    readdir_check();
+    exec_check(b"init child ok");
+}
+
+fn signal_check() {
+    let act = SigAction::new(on_usr1, 0);
+    if unsafe { signal::sigaction(signal::SIGUSR1, &act, None) }.is_err() {
+        fail(b"sigaction");
+    }
+    if signal::kill(process::getpid() as i32, signal::SIGUSR1).is_err()
+        || !SIGUSR1_SEEN.load(Ordering::SeqCst)
+    {
+        fail(b"signal");
+    }
+    let _ = io::write(io::STDOUT, b"signal ok\n");
+}
+
+fn sleep_check() {
+    if time::nanosleep(&Timespec::from_millis(50)).is_ok() {
+        let _ = io::write(io::STDOUT, b"sleep ok\n");
+    } else {
+        fail(b"sleep");
+    }
+}
+
+fn readdir_check() {
+    let fd = match io::open(b"/\0", io::O_RDONLY, 0) {
+        Ok(f) => f,
+        Err(_) => fail(b"readdir"),
+    };
+    let mut buf = [0u8; 1024];
+    match io::getdents64(fd, &mut buf) {
+        Ok(n) => {
+            let count = io::Dirents::new(&buf[..n]).count();
+            if count == 0 {
+                fail(b"readdir");
+            }
+            print_num(b"readdir ", count as u64, b" entries\n");
+        }
+        Err(_) => fail(b"readdir"),
+    }
+    let _ = io::close(fd);
+}
+
+fn exec_check(msg: &[u8]) {
+    match unsafe { process::fork() } {
+        Ok(0) => {
+            let path = b"/proc/self/exe\0";
+            let a0 = b"aetheris\0";
+            let a1 = b"smoke-child\0";
+            let argv: [*const u8; 3] = [a0.as_ptr(), a1.as_ptr(), core::ptr::null()];
+            let envp: [*const u8; 1] = [core::ptr::null()];
+            let _ = unsafe { process::execve(path, &argv, &envp) };
+            process::exit(43);
+        }
+        Ok(pid) => match process::wait4(pid as i32, 0) {
+            Ok((_, st)) if process::exit_code(st) == 7 => {
+                let _ = io::write(io::STDOUT, msg);
+                let _ = io::write(io::STDOUT, b"\n");
+            }
+            _ => fail(b"exec"),
+        },
+        Err(_) => fail(b"exec"),
+    }
+}
+
 fn smoke() {
     print_num(b"pid ", process::getpid() as u64, b"\n");
     print_num(b"ppid ", process::getppid() as u64, b"\n");
@@ -78,24 +263,7 @@ fn smoke() {
         Err(_) => fail(b"fork"),
     }
 
-    match unsafe { process::fork() } {
-        Ok(0) => {
-            let path = b"/proc/self/exe\0";
-            let a0 = b"aetheris\0";
-            let a1 = b"smoke-child\0";
-            let argv: [*const u8; 3] = [a0.as_ptr(), a1.as_ptr(), core::ptr::null()];
-            let envp: [*const u8; 1] = [core::ptr::null()];
-            let _ = unsafe { process::execve(path, &argv, &envp) };
-            process::exit(43);
-        }
-        Ok(pid) => match process::wait4(pid as i32, 0) {
-            Ok((_, st)) if process::exit_code(st) == 7 => {
-                let _ = io::write(io::STDOUT, b"exec ok confirmed\n");
-            }
-            _ => fail(b"exec"),
-        },
-        Err(_) => fail(b"exec"),
-    }
+    exec_check(b"exec ok confirmed");
 
     match io::open(b"/etc/hostname\0", io::O_RDONLY, 0) {
         Ok(fd) => {
@@ -112,6 +280,10 @@ fn smoke() {
             let _ = io::write(io::STDOUT, b"read skipped\n");
         }
     }
+
+    sleep_check();
+    readdir_check();
+    signal_check();
 
     let _ = io::write(io::STDOUT, b"smoke ok\n");
     process::exit(0)
