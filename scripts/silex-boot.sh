@@ -30,7 +30,7 @@ args=(-machine q35 -accel tcg -cpu max -smp "${SMP:-2}" -m "${MEM:-1G}" -vga std
       -device isa-debug-exit,iobase=0xf4,iosize=4 -kernel "$FERRITE" -initrd "$vm/root.cpio")
 rc=0
 if [[ $mode = --test ]]; then
-    timeout -k 2 "${TIMEOUT:-90}" qemu-system-x86_64 "${args[@]}" -append 'console=ttyS0 silex-test strace' \
+    timeout -k 2 "${TIMEOUT:-90}" qemu-system-x86_64 "${args[@]}" -append 'console=ttyS0 silex-test' \
         </dev/null > "$vm/serial.log" 2>&1 || rc=$?
     cat "$vm/serial.log"
     grep -q 'mount proc ok' "$vm/serial.log"

@@ -71,9 +71,9 @@ fn load_elf(mm: &Mm, i: &Arc<dyn Inode>, is_interp: bool) -> KResult<Loaded> {
                         mm.write_bytes(file_end, &z)?;
                     }
                 }
-                let bss_start = (file_end + 4095) & !4095;
+                let bss_start = if p.filesz == 0 { va & !4095 } else { (file_end + 4095) & !4095 };
                 let bss_end = (mem_end + 4095) & !4095;
-                if bss_end > bss_start {
+                if p.memsz > p.filesz && bss_end > bss_start {
                     mm.mmap(bss_start, bss_end - bss_start, prot, MAP_PRIVATE | MAP_FIXED, None, 0, VmaName::None)?;
                 }
                 end = end.max(mem_end);
