@@ -24,6 +24,7 @@ const WORDS_MAX: usize = 40;
 const ENV_MAX: usize = 32;
 const ENT_MAX: usize = 128;
 const HIST_MAX: usize = 32;
+const PEND_MAX: usize = 128;
 
 global_asm!(
     ".globl _start",
@@ -1039,6 +1040,12 @@ impl Hist {
     }
 }
 
+enum Feed {
+    Line(usize),
+    Stop,
+    More,
+}
+
 struct Editor {
     buf: [u8; LINE_MAX],
     len: usize,
@@ -1047,6 +1054,8 @@ struct Editor {
     hist_pos: usize,
     saved_line: [u8; LINE_MAX],
     saved_len: usize,
+    pend: [u8; PEND_MAX],
+    pend_len: usize,
 }
 
 impl Editor {
@@ -1059,6 +1068,8 @@ impl Editor {
             hist_pos: 0,
             saved_line: [0; LINE_MAX],
             saved_len: 0,
+            pend: [0; PEND_MAX],
+            pend_len: 0,
         }
     }
 
@@ -1271,6 +1282,54 @@ impl Editor {
         *esc_len = 0;
     }
 
+    fn feed(&mut self, chunk: &[u8], esc: &mut [u8; 4], esc_len: &mut usize) -> Feed {
+        for (i, &c) in chunk.iter().enumerate() {
+            if *esc_len > 0 {
+                self.esc_byte(esc, esc_len, c);
+                continue;
+            }
+            match c {
+                0x1b => {
+                    esc[0] = 0x1b;
+                    *esc_len = 1;
+                }
+                b'\n' | b'\r' => {
+                    out(b"\n");
+                    let l = self.commit();
+                    let rest = chunk.len() - i - 1;
+                    if rest > self.pend.len() {
+                        return Feed::Line(l);
+                    }
+                    if rest > 0 {
+                        self.pend[..rest].copy_from_slice(&chunk[i + 1..]);
+                        self.pend_len = rest;
+                    }
+                    return Feed::Line(l);
+                }
+                0x04 => {
+                    if self.len == 0 {
+                        out(b"\n");
+                        return Feed::Stop;
+                    }
+                    self.del_under();
+                }
+                0x03 => {
+                    out(b"^C\n");
+                    return Feed::Line(0);
+                }
+                0x7f | 0x08 => self.backspace(),
+                0x01 => self.home(),
+                0x05 => self.end(),
+                0x15 => self.kill_line(),
+                0x17 => self.kill_word(),
+                b'\t' => {}
+                0x20..=0x7e => self.insert(c),
+                _ => {}
+            }
+        }
+        Feed::More
+    }
+
     fn read_line_interactive(&mut self) -> Option<usize> {
         SIGINT_FLAG.store(false, Ordering::Relaxed);
         self.len = 0;
@@ -1279,8 +1338,19 @@ impl Editor {
         self.draw();
         let mut esc = [0u8; 4];
         let mut esc_len = 0usize;
-        let mut chunk = [0u8; 32];
         loop {
+            if self.pend_len > 0 {
+                let n = self.pend_len;
+                let mut tmp = [0u8; PEND_MAX];
+                tmp[..n].copy_from_slice(&self.pend[..n]);
+                self.pend_len = 0;
+                match self.feed(&tmp[..n], &mut esc, &mut esc_len) {
+                    Feed::Line(l) => return Some(l),
+                    Feed::Stop => return None,
+                    Feed::More => continue,
+                }
+            }
+            let mut chunk = [0u8; 32];
             match io::read(io::Fd(0), &mut chunk) {
                 Ok(0) => {
                     out(b"\n");
@@ -1303,46 +1373,11 @@ impl Editor {
                     out(b"\n");
                     return None;
                 }
-                Ok(n) => {
-                    let mut i = 0;
-                    while i < n {
-                        let c = chunk[i];
-                        i += 1;
-                        if esc_len > 0 {
-                            self.esc_byte(&mut esc, &mut esc_len, c);
-                            continue;
-                        }
-                        match c {
-                            0x1b => {
-                                esc[0] = 0x1b;
-                                esc_len = 1;
-                            }
-                            b'\n' | b'\r' => {
-                                out(b"\n");
-                                return Some(self.commit());
-                            }
-                            0x7f | 0x08 => self.backspace(),
-                            0x01 => self.home(),
-                            0x05 => self.end(),
-                            0x04 => {
-                                if self.len == 0 {
-                                    out(b"\n");
-                                    return None;
-                                }
-                                self.del_under();
-                            }
-                            0x15 => self.kill_line(),
-                            0x17 => self.kill_word(),
-                            0x03 => {
-                                out(b"^C\n");
-                                return Some(0);
-                            }
-                            b'\t' => {}
-                            0x20..=0x7e => self.insert(c),
-                            _ => {}
-                        }
-                    }
-                }
+                Ok(n) => match self.feed(&chunk[..n], &mut esc, &mut esc_len) {
+                    Feed::Line(l) => return Some(l),
+                    Feed::Stop => return None,
+                    Feed::More => {}
+                },
             }
         }
     }
