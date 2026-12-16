@@ -30,6 +30,7 @@
 | loader/ | UEFI-загрузчик, передаёт управление ядру через PVH |
 | vdso/ | vDSO: clock_gettime, gettimeofday, time, getcpu, getrandom |
 | userland/kurogane/ | базовая библиотека вместо glibc и musl: сырые syscall и safe API |
+| userland/dashell/ | шелл системы на kurogane: пайпы, редиректы, встроенные команды |
 | userland/aetheris/ | будущий init системы, каркас с smoke-проверкой |
 | tests/ | регрессионные тесты ABI, звук, бенчмарки |
 | tools/ferrite-model/ | модели Loom и формальные проверки |
@@ -55,9 +56,10 @@ cargo build --release --manifest-path loader/Cargo.toml
 
 ## Userland
 
-Пользовательский мир Silex свой, на Rust. Ядро остаётся совместимым с Linux ABI, поэтому чужие статические бинарники по-прежнему запускаются, но наши программы libc не используют.
+Пользовательский мир Silex свой, на Rust. Ядро остаётся совместимым с Linux ABI, поэтому чужие статические бинарники по-прежнему запускаются, но наши программы libc не используют. kurogane держит ту же традицию: номер системного вызова, errno и поведение совпадают с Linux ABI, поэтому собранные с ней бинарники одинаково работают и в Silex, и на обычном Linux, что и проверяют smoke-тесты CI на хосте.
 
 - userland/kurogane - базовая библиотека вместо glibc и musl. Прямые системные вызовы Linux ABI из Rust через инструкцию syscall, поверх них безопасный API: файлы и директории (getdents64, mount, chdir, chroot, mkdir, pivot_root), процессы (fork, execve, wait4), сигналы с собственным SA_RESTORER-трамплином вместо трамплина libc, nanosleep, errno, разбор argv. Части std замещаются по мере роста.
+- userland/dashell - шелл системы. Точка входа без crt, токенизатор с кавычками и экранированием, встроенные cd, pwd, echo, env, export, exit и version, запуск внешних команд с поиском по PATH, конвейеры через pipe и dup2, перенаправления >, >> и <, фон через &, расширения $VAR и $?, код возврата последней команды. Собирается на kurogane и работает и в госте Silex, и на Linux-хосте.
 - userland/aetheris - init системы. Точка входа _start без crt, разбор argv, как PID 1 монтирует proc, sysfs и devtmpfs, игнорирует сигналы завершения, запускает /bin/sh и перезапускает его, собирая зомби через wait4. Режим --init-test проверяет сигналы, readdir и execve и выходит с кодом 0, режим --smoke гоняет полный набор, включая nanosleep, на любом Linux-хосте. При cmdline silex-pivot init монтирует ext4-устройство из параметра pivotroot=, делает pivot_root в него и запускает /init уже с настоящего корня.
 
 Готовые Rust-библиотеки уровня libc существуют (relibc, rustix), но базу делаем свою: она маленькая, прозрачная и растёт ровно под нужды Silex.
@@ -73,7 +75,7 @@ cargo build --release
 
 ## Boot с aetheris
 
-scripts/silex-boot.sh собирает минимальный initramfs, где /init это aetheris, и грузит ядро в QEMU. Режим --test передаёт cmdline silex-test: init монтирует файловые системы, гоняет проверки и выходит, скрипт сверяет серийный лог с ожидаемыми строками, включая 'init exited with status 0x0' от ядра. Режим --shell добавляет в initramfs busybox и оставляет интерактивный шелл на serial-консоли. Режим --shell-test прогоняет тот же путь в CI: в serial подаются команды, проверяются вывод шелла и его перезапуск после exit.
+scripts/silex-boot.sh собирает минимальный initramfs, где /init это aetheris, и грузит ядро в QEMU. Режим --test передаёт cmdline silex-test: init монтирует файловые системы, гоняет проверки и выходит, скрипт сверяет серийный лог с ожидаемыми строками, включая 'init exited with status 0x0' от ядра. Режим --shell добавляет в initramfs dashell как /bin/sh и busybox с апплетами для внешних команд, оставляя интерактивный шелл на serial-консоли. Режим --shell-test прогоняет тот же путь в CI: в serial подаются команды, проверяются вывод встроенной version шелла dashell, вывод echo и перезапуск после exit.
 
 ```sh
 scripts/silex-boot.sh --test
