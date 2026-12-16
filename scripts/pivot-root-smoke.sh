@@ -29,7 +29,7 @@ AETHERIS=userland/aetheris/target/x86_64-unknown-none/release/aetheris
 WORK=$(mktemp -d /tmp/ferrite-pivot.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 
-# 1. ext4 rootfs image seeded from a host directory
+# 1. whole-disk ext4 rootfs image seeded from a host directory
 ROOT_SRC="$WORK/rootfs"
 mkdir -p "$ROOT_SRC/bin" "$ROOT_SRC/dev" "$ROOT_SRC/proc" "$ROOT_SRC/sys" "$ROOT_SRC/old"
 cp "$BB" "$ROOT_SRC/bin/busybox"
@@ -71,7 +71,7 @@ timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
     -drive "id=nv0,file=$DISK_IMG,format=raw,if=none" \
     -device nvme,drive=nv0,serial=ferritepiv \
     -kernel "$KBIN" -initrd "$INITRD" \
-    -append "console=ttyS0 silex-pivot pivotroot=/dev/nvme0n1p1 init=/init nvme.rw=SERIAL=ferritepiv" \
+    -append "console=ttyS0 silex-pivot pivotroot=/dev/nvme0n1 init=/init nvme.rw=SERIAL=ferritepiv" \
     </dev/null > "$LOG" 2>&1 || true
 cat "$LOG"
 

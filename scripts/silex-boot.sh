@@ -51,7 +51,7 @@ if [[ $mode = --test ]]; then
     grep -q 'init ok' "$vm/serial.log"
     grep -q 'init exited with status 0x0' "$vm/serial.log"
 elif [[ $mode = --shell-test ]]; then
-    printf 'version\necho SHELL_BOOT_OK\nexit\npoweroff -f\n' | timeout -k 2 "${TIMEOUT:-150}" qemu-system-x86_64 "${args[@]}" \
+    (sleep 25; printf 'version\necho SHELL_BOOT_OK\nexit\npoweroff -f\n') | timeout -k 2 "${TIMEOUT:-150}" qemu-system-x86_64 "${args[@]}" \
         -append 'console=ttyS0' > "$vm/serial.log" 2>&1 || rc=$?
     cat "$vm/serial.log"
     grep -q 'dashell 0.1.0' "$vm/serial.log"
