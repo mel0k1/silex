@@ -58,7 +58,7 @@ cargo build --release --manifest-path loader/Cargo.toml
 Пользовательский мир Silex свой, на Rust. Ядро остаётся совместимым с Linux ABI, поэтому чужие статические бинарники по-прежнему запускаются, но наши программы libc не используют.
 
 - userland/kurogane - базовая библиотека вместо glibc и musl. Прямые системные вызовы Linux ABI из Rust через инструкцию syscall, поверх них безопасный API: файлы и директории (getdents64, mount, chdir, chroot), процессы (fork, execve, wait4), сигналы с собственным SA_RESTORER-трамплином вместо трамплина libc, nanosleep, errno, разбор argv. Части std замещаются по мере роста.
-- userland/aetheris - init системы. Точка входа _start без crt, разбор argv, как PID 1 монтирует proc, sysfs и devtmpfs, игнорирует сигналы завершения, запускает /bin/sh и перезапускает его, собирая зомби через wait4. Режим --init-test выполняет те же шаги плюс проверки сигналов, сна, readdir и execve и выходит с кодом 0, режим --smoke гоняет проверки на любом Linux-хосте.
+- userland/aetheris - init системы. Точка входа _start без crt, разбор argv, как PID 1 монтирует proc, sysfs и devtmpfs, игнорирует сигналы завершения, запускает /bin/sh и перезапускает его, собирая зомби через wait4. Режим --init-test проверяет сигналы, readdir и execve и выходит с кодом 0, режим --smoke гоняет полный набор, включая nanosleep, на любом Linux-хосте.
 
 Готовые Rust-библиотеки уровня libc существуют (relibc, rustix), но базу делаем свою: она маленькая, прозрачная и растёт ровно под нужды Silex.
 
@@ -79,6 +79,8 @@ scripts/silex-boot.sh собирает минимальный initramfs, где 
 scripts/silex-boot.sh --test
 scripts/silex-boot.sh --shell
 ```
+
+Известное ограничение: под QEMU TCG таймерные прерывания в госте не приходят. Ядро программирует LAPIC-таймер только в режиме TSC-deadline, которого TCG не доставляет, поэтому nanosleep в госте зависает при полностью рабочей кооперативной планировке. Проверки сна остались в --smoke на хосте, periodic-режим LAPIC-таймера как fallback - задача ядра на будущее.
 
 ## Запуск
 
