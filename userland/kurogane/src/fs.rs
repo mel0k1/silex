@@ -27,6 +27,18 @@ pub fn chdir(path: &[u8]) -> Result<(), Errno> {
     sys::cvt(ret).map(|_| ())
 }
 
+pub fn mkdir(path: &[u8], mode: u32) -> Result<(), Errno> {
+    let ret = unsafe { sys::syscall2(nr::MKDIR, path.as_ptr() as usize, mode as usize) };
+    sys::cvt(ret).map(|_| ())
+}
+
+pub fn pivot_root(new_root: &[u8], put_old: &[u8]) -> Result<(), Errno> {
+    let ret = unsafe {
+        sys::syscall2(nr::PIVOT_ROOT, new_root.as_ptr() as usize, put_old.as_ptr() as usize)
+    };
+    sys::cvt(ret).map(|_| ())
+}
+
 pub fn chroot(path: &[u8]) -> Result<(), Errno> {
     let ret = unsafe { sys::syscall1(nr::CHROOT, path.as_ptr() as usize) };
     sys::cvt(ret).map(|_| ())
