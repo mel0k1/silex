@@ -7,6 +7,7 @@ pub mod io;
 pub mod process;
 pub mod signal;
 pub mod sys;
+pub mod termios;
 pub mod time;
 
 pub const VERSION: &str = "0.1.0";

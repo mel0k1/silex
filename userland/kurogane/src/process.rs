@@ -51,6 +51,16 @@ pub fn wait4(pid: i32, flags: i32) -> Result<(i32, i32), Errno> {
     sys::cvt(ret).map(|r| (r as i32, status))
 }
 
+pub fn setpgid(pid: i32, pgid: i32) -> Result<(), Errno> {
+    let ret = unsafe { sys::syscall2(nr::SETPGID, pid as usize, pgid as usize) };
+    sys::cvt(ret).map(|_| ())
+}
+
+pub fn setsid() -> Result<u32, Errno> {
+    let ret = unsafe { sys::syscall0(nr::SETSID) };
+    sys::cvt(ret).map(|v| v as u32)
+}
+
 pub fn exit_code(status: i32) -> i32 {
     (status >> 8) & 0xff
 }
