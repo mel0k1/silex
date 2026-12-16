@@ -14,3 +14,5 @@ third_party/smoltcp/Cargo.lock
 .DS_Store
 /bench/userland-gauntlet/cache/
 
+/userland/kurogane/target
+/userland/aetheris/target
