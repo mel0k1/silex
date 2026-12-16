@@ -41,6 +41,17 @@ pub fn close(fd: Fd) -> Result<(), Errno> {
     sys::cvt(ret).map(|_| ())
 }
 
+pub fn dup2(old: Fd, new: Fd) -> Result<Fd, Errno> {
+    let ret = unsafe { sys::syscall2(nr::DUP2, old.0 as usize, new.0 as usize) };
+    sys::cvt(ret).map(|v| Fd(v as i32))
+}
+
+pub fn pipe() -> Result<(Fd, Fd), Errno> {
+    let mut fds = [0i32; 2];
+    let ret = unsafe { sys::syscall1(nr::PIPE, fds.as_mut_ptr() as usize) };
+    sys::cvt(ret).map(|_| (Fd(fds[0]), Fd(fds[1])))
+}
+
 pub fn getdents64(fd: Fd, buf: &mut [u8]) -> Result<usize, Errno> {
     if buf.is_empty() {
         return Ok(0);
