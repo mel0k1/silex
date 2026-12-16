@@ -1,0 +1,989 @@
+#![no_std]
+#![no_main]
+
+use core::arch::global_asm;
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use kurogane::env::Args;
+use kurogane::fs;
+use kurogane::io::{self, Fd};
+use kurogane::process;
+use kurogane::signal::{self, SigAction};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const LINE_MAX: usize = 1024;
+const TOKBUF_MAX: usize = 2048;
+const ARG_MAX: usize = 2048;
+const PATH_MAX: usize = 512;
+const TOK_MAX: usize = 96;
+const STAGE_MAX: usize = 16;
+const WORDS_MAX: usize = 40;
+const ENV_MAX: usize = 32;
+const ENT_MAX: usize = 128;
+
+global_asm!(
+    ".globl _start",
+    "_start:",
+    "mov [{init_rsp}], rsp",
+    "call {rust_main}",
+    init_rsp = sym INIT_RSP,
+    rust_main = sym rust_main,
+);
+
+static INIT_RSP: AtomicUsize = AtomicUsize::new(0);
+static LAST_STATUS: AtomicI32 = AtomicI32::new(0);
+
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! {
+    process::exit(101)
+}
+
+fn out(b: &[u8]) {
+    let _ = io::write(io::STDOUT, b);
+}
+
+fn dec(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = 20;
+    if v == 0 {
+        buf[19] = b'0';
+        return &buf[19..20];
+    }
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
+fn write_num(b: u64) {
+    let mut d = [0u8; 20];
+    out(dec(b, &mut d));
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum K {
+    Word,
+    Pipe,
+    Lt,
+    Gt,
+    GtGt,
+    Semi,
+    Amp,
+}
+
+struct Toks {
+    k: [K; TOK_MAX],
+    s: [u16; TOK_MAX],
+    l: [u16; TOK_MAX],
+    n: usize,
+    tb_len: usize,
+    cur: Option<usize>,
+}
+
+impl Toks {
+    fn new() -> Toks {
+        Toks {
+            k: [K::Word; TOK_MAX],
+            s: [0; TOK_MAX],
+            l: [0; TOK_MAX],
+            n: 0,
+            tb_len: 0,
+            cur: None,
+        }
+    }
+
+    fn flush_word(&mut self, tb: &mut [u8]) {
+        if let Some(st) = self.cur.take() {
+            if self.n < TOK_MAX {
+                self.k[self.n] = K::Word;
+                self.s[self.n] = st as u16;
+                self.l[self.n] = (self.tb_len - st) as u16;
+                self.n += 1;
+            }
+            if self.tb_len < tb.len() {
+                tb[self.tb_len] = 0;
+                self.tb_len += 1;
+            }
+        }
+    }
+
+    fn add_byte(&mut self, tb: &mut [u8], c: u8) -> bool {
+        if self.tb_len >= tb.len() {
+            return false;
+        }
+        if self.cur.is_none() {
+            if self.n >= TOK_MAX {
+                return false;
+            }
+            self.cur = Some(self.tb_len);
+        }
+        tb[self.tb_len] = c;
+        self.tb_len += 1;
+        true
+    }
+
+    fn add_status(&mut self, tb: &mut [u8], code: i32) -> bool {
+        let mut d = [0u8; 20];
+        let s = dec(code.max(0) as u64, &mut d);
+        for &c in s {
+            if !self.add_byte(tb, c) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn push_op(&mut self, k: K, tb: &mut [u8]) {
+        self.flush_word(tb);
+        if self.n < TOK_MAX {
+            self.k[self.n] = k;
+            self.n += 1;
+        }
+    }
+
+    fn word<'a>(&self, i: usize, tb: &'a [u8]) -> &'a [u8] {
+        let s = self.s[i] as usize;
+        let l = self.l[i] as usize;
+        &tb[s..s + l]
+    }
+}
+
+fn tokenize(line: &[u8], tb: &mut [u8], env: &Env) -> Toks {
+    let mut t = Toks::new();
+    let mut i = 0;
+    while i < line.len() {
+        let c = line[i];
+        match c {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                t.flush_word(tb);
+                i += 1;
+            }
+            b'\'' => {
+                i += 1;
+                while i < line.len() && line[i] != b'\'' {
+                    if !t.add_byte(tb, line[i]) {
+                        return t;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                while i < line.len() && line[i] != b'"' {
+                    if line[i] == b'\\' && i + 1 < line.len() {
+                        let n = line[i + 1];
+                        if n == b'"' || n == b'\\' || n == b'$' {
+                            i += 1;
+                        }
+                    }
+                    if !t.add_byte(tb, line[i]) {
+                        return t;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 < line.len() {
+                    if !t.add_byte(tb, line[i + 1]) {
+                        return t;
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'|' => {
+                t.push_op(K::Pipe, tb);
+                i += 1;
+            }
+            b'<' => {
+                t.push_op(K::Lt, tb);
+                i += 1;
+            }
+            b';' => {
+                t.push_op(K::Semi, tb);
+                i += 1;
+            }
+            b'&' => {
+                t.push_op(K::Amp, tb);
+                i += 1;
+            }
+            b'>' => {
+                if i + 1 < line.len() && line[i + 1] == b'>' {
+                    t.push_op(K::GtGt, tb);
+                    i += 2;
+                } else {
+                    t.push_op(K::Gt, tb);
+                    i += 1;
+                }
+            }
+            b'$' => {
+                if i + 1 < line.len() && line[i + 1] == b'?' {
+                    let st = LAST_STATUS.load(Ordering::Relaxed);
+                    if !t.add_status(tb, st) {
+                        return t;
+                    }
+                    i += 2;
+                } else {
+                    let mut j = i + 1;
+                    while j < line.len()
+                        && (line[j].is_ascii_alphanumeric() || line[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    if j > i + 1 {
+                        let name = &line[i + 1..j];
+                        if let Some(v) = env.getenv(name) {
+                            for &vc in v {
+                                if !t.add_byte(tb, vc) {
+                                    return t;
+                                }
+                            }
+                        }
+                        i = j;
+                    } else {
+                        if !t.add_byte(tb, c) {
+                            return t;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            b'#' => {
+                if t.cur.is_none() {
+                    while i < line.len() && line[i] != b'\n' {
+                        i += 1;
+                    }
+                } else {
+                    if !t.add_byte(tb, c) {
+                        return t;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                if !t.add_byte(tb, c) {
+                    return t;
+                }
+                i += 1;
+            }
+        }
+    }
+    t.flush_word(tb);
+    t
+}
+
+#[derive(Clone, Copy)]
+struct Stage {
+    first: usize,
+    words: usize,
+    rin: i16,
+    rout: i16,
+    rerr: i16,
+    append: bool,
+}
+
+impl Stage {
+    fn new() -> Stage {
+        Stage {
+            first: 0,
+            words: 0,
+            rin: -1,
+            rout: -1,
+            rerr: -1,
+            append: false,
+        }
+    }
+}
+
+struct Cmd {
+    st: [Stage; STAGE_MAX],
+    n: usize,
+    bg: bool,
+}
+
+impl Cmd {
+    fn new() -> Cmd {
+        Cmd {
+            st: [Stage::new(); STAGE_MAX],
+            n: 0,
+            bg: false,
+        }
+    }
+}
+
+fn parse_command(t: &Toks, pos: &mut usize) -> Result<Option<Cmd>, ()> {
+    let mut cmd = Cmd::new();
+    let mut cur = Stage::new();
+    while *pos < t.n {
+        let i = *pos;
+        let k = t.k[i];
+        match k {
+            K::Word => {
+                if cur.words == 0 {
+                    cur.first = i;
+                }
+                cur.words += 1;
+                if cur.words > WORDS_MAX {
+                    return Err(());
+                }
+                cmd.st[cmd.n] = cur;
+                *pos += 1;
+            }
+            K::Pipe => {
+                if cur.words == 0 {
+                    return Err(());
+                }
+                if cmd.n + 1 >= STAGE_MAX {
+                    return Err(());
+                }
+                cmd.n += 1;
+                cur = Stage::new();
+                cmd.st[cmd.n] = cur;
+                *pos += 1;
+            }
+            K::Lt | K::Gt | K::GtGt => {
+                if *pos + 1 >= t.n || t.k[*pos + 1] != K::Word {
+                    return Err(());
+                }
+                let tgt = (*pos + 1) as i16;
+                match k {
+                    K::Lt => cur.rin = tgt,
+                    K::Gt => {
+                        cur.rout = tgt;
+                        cur.append = false;
+                    }
+                    _ => {
+                        cur.rout = tgt;
+                        cur.append = true;
+                    }
+                }
+                cmd.st[cmd.n] = cur;
+                *pos += 2;
+            }
+            K::Semi => {
+                *pos += 1;
+                break;
+            }
+            K::Amp => {
+                cmd.bg = true;
+                *pos += 1;
+                break;
+            }
+        }
+    }
+    if cur.words > 0 || cur.rin >= 0 || cur.rout >= 0 || cur.rerr >= 0 {
+        cmd.n += 1;
+    }
+    if cmd.n == 0 {
+        return Ok(None);
+    }
+    Ok(Some(cmd))
+}
+
+struct Env {
+    ent: [([u8; ENT_MAX], usize); ENV_MAX],
+    n: usize,
+}
+
+impl Env {
+    fn new(args: &Args) -> Env {
+        let mut e = Env {
+            ent: [([0; ENT_MAX], 0); ENV_MAX],
+            n: 0,
+        };
+        let mut i = 0;
+        loop {
+            match unsafe { args.env(i) } {
+                None => break,
+                Some(v) => {
+                    e.put(v);
+                    i += 1;
+                }
+            }
+        }
+        e
+    }
+
+    fn put(&mut self, v: &[u8]) {
+        if self.n >= ENV_MAX {
+            return;
+        }
+        let l = v.len().min(ENT_MAX - 1);
+        self.ent[self.n].0[..l].copy_from_slice(&v[..l]);
+        self.ent[self.n].0[l] = 0;
+        self.ent[self.n].1 = l;
+        self.n += 1;
+    }
+
+    fn getenv(&self, name: &[u8]) -> Option<&[u8]> {
+        let mut i = 0;
+        while i < self.n {
+            let (b, l) = &self.ent[i];
+            let e = &b[..*l];
+            if e.len() > name.len() && e.starts_with(name) && e[name.len()] == b'=' {
+                return Some(&e[name.len() + 1..]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn set(&mut self, entry: &[u8]) {
+        let mut eq = None;
+        let mut i = 0;
+        while i < entry.len() {
+            if entry[i] == b'=' {
+                eq = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(eq) = eq else { return };
+        let name = &entry[..eq];
+        let mut i = 0;
+        while i < self.n {
+            let (b, l) = &self.ent[i];
+            let e = &b[..*l];
+            if e.len() > name.len() && e.starts_with(name) && e[name.len()] == b'=' {
+                let l = entry.len().min(ENT_MAX - 1);
+                self.ent[i].0[..l].copy_from_slice(&entry[..l]);
+                self.ent[i].0[l] = 0;
+                self.ent[i].1 = l;
+                return;
+            }
+            i += 1;
+        }
+        self.put(entry);
+    }
+
+    fn print(&self) {
+        let mut i = 0;
+        while i < self.n {
+            let (b, l) = &self.ent[i];
+            out(&b[..*l]);
+            out(b"\n");
+            i += 1;
+        }
+    }
+}
+
+fn eq(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+fn is_builtin(name: &[u8]) -> bool {
+    eq(name, b"cd")
+        || eq(name, b"pwd")
+        || eq(name, b"echo")
+        || eq(name, b"exit")
+        || eq(name, b"env")
+        || eq(name, b"export")
+        || eq(name, b"version")
+}
+
+fn num_parse(b: &[u8]) -> Option<i32> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut v: i64 = 0;
+    let mut neg = false;
+    let mut i = 0;
+    if b[0] == b'-' {
+        neg = true;
+        i = 1;
+    }
+    while i < b.len() {
+        if !(b'0'..=b'9').contains(&b[i]) {
+            return None;
+        }
+        v = v * 10 + (b[i] - b'0') as i64;
+        if v > 1_000_000 {
+            v = 1_000_000;
+        }
+        i += 1;
+    }
+    Some(if neg { (-v) as i32 } else { v as i32 })
+}
+
+fn builtin_run(name: &[u8], words: &[&[u8]], env: &mut Env) -> i32 {
+    if eq(name, b"cd") {
+        let tgt: &[u8] = if words.len() > 1 {
+            words[1]
+        } else {
+            match env.getenv(b"HOME") {
+                Some(h) => h,
+                None => b"/",
+            }
+        };
+        match fs::chdir(tgt) {
+            Ok(()) => 0,
+            Err(e) => {
+                out(b"dashell: cd: ");
+                out(tgt);
+                out(b": ");
+                out(e.name().as_bytes());
+                out(b"\n");
+                1
+            }
+        }
+    } else if eq(name, b"pwd") {
+        let mut buf = [0u8; PATH_MAX];
+        match fs::getcwd(&mut buf) {
+            Ok(n) => {
+                out(&buf[..n]);
+                out(b"\n");
+                0
+            }
+            Err(e) => {
+                out(b"dashell: pwd: ");
+                out(e.name().as_bytes());
+                out(b"\n");
+                1
+            }
+        }
+    } else if eq(name, b"echo") {
+        let mut i = 1;
+        let mut nl = true;
+        if words.len() > 1 && eq(words[1], b"-n") {
+            nl = false;
+            i = 2;
+        }
+        let mut first = true;
+        while i < words.len() {
+            if !first {
+                out(b" ");
+            }
+            first = false;
+            out(words[i]);
+            i += 1;
+        }
+        if nl {
+            out(b"\n");
+        }
+        0
+    } else if eq(name, b"env") {
+        env.print();
+        0
+    } else if eq(name, b"export") {
+        let mut i = 1;
+        while i < words.len() {
+            env.set(words[i]);
+            i += 1;
+        }
+        0
+    } else if eq(name, b"version") {
+        out(b"dashell ");
+        out(VERSION.as_bytes());
+        out(b"\n");
+        0
+    } else if eq(name, b"exit") {
+        let code = if words.len() > 1 {
+            num_parse(words[1]).unwrap_or(0)
+        } else {
+            LAST_STATUS.load(Ordering::Relaxed)
+        };
+        process::exit(code & 0xff)
+    } else {
+        0
+    }
+}
+
+fn words_of<'a>(t: &'a Toks, st: &Stage, tb: &'a [u8]) -> [&'a [u8]; WORDS_MAX] {
+    let mut arr: [&[u8]; WORDS_MAX] = [b""; WORDS_MAX];
+    let mut i = 0;
+    let mut wi = st.first;
+    while i < st.words {
+        arr[i] = t.word(wi, tb);
+        wi += 1;
+        i += 1;
+    }
+    arr
+}
+
+fn exec_external(
+    t: &Toks,
+    st: &Stage,
+    env: &Env,
+    tb: &[u8],
+    argbuf: &mut [u8],
+    pathbuf: &mut [u8],
+) -> i32 {
+    let mut argv: [*const u8; WORDS_MAX + 1] = [core::ptr::null(); WORDS_MAX + 1];
+    let mut used = 0usize;
+    let mut wi = st.first;
+    let mut count = 0usize;
+    while count < st.words {
+        let w = t.word(wi, tb);
+        let wl = w.len();
+        if used + wl + 1 > argbuf.len() {
+            out(b"dashell: argument too long\n");
+            return 1;
+        }
+        argbuf[used..used + wl].copy_from_slice(w);
+        argbuf[used + wl] = 0;
+        argv[count] = unsafe { argbuf.as_ptr().add(used) };
+        used += wl + 1;
+        wi += 1;
+        count += 1;
+    }
+    let name = t.word(st.first, tb);
+    let mut envp: [*const u8; ENV_MAX + 1] = [core::ptr::null(); ENV_MAX + 1];
+    let mut en = 0;
+    while en < env.n {
+        envp[en] = env.ent[en].0.as_ptr();
+        en += 1;
+    }
+    if name.contains(&b'/') {
+        if name.len() >= pathbuf.len() {
+            out(b"dashell: path too long\n");
+            return 1;
+        }
+        pathbuf[..name.len()].copy_from_slice(name);
+        match unsafe { process::execve(&pathbuf[..name.len()], &argv, &envp) } {
+            Ok(()) => 0,
+            Err(e) => {
+                out(b"dashell: ");
+                out(name);
+                out(b": ");
+                out(e.name().as_bytes());
+                out(b"\n");
+                126
+            }
+        }
+    } else {
+        let path = match env.getenv(b"PATH") {
+            Some(p) if !p.is_empty() => p,
+            _ => b"/bin",
+        };
+        let mut dl = 0usize;
+        let mut i = 0usize;
+        loop {
+            let at_end = i == path.len();
+            if at_end || path[i] == b':' {
+                let dir = &path[dl..i];
+                dl = i + 1;
+                let total = dir.len() + 1 + name.len();
+                if total < pathbuf.len() {
+                    pathbuf[..dir.len()].copy_from_slice(dir);
+                    pathbuf[dir.len()] = b'/';
+                    pathbuf[dir.len() + 1..total].copy_from_slice(name);
+                    match unsafe { process::execve(&pathbuf[..total], &argv, &envp) } {
+                        Ok(()) => return 0,
+                        Err(e) => {
+                            if e.0 != 2 {
+                                out(b"dashell: ");
+                                out(&pathbuf[..total]);
+                                out(b": ");
+                                out(e.name().as_bytes());
+                                out(b"\n");
+                                return 126;
+                            }
+                        }
+                    }
+                }
+                if at_end {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        out(b"dashell: ");
+        out(name);
+        out(b": command not found\n");
+        127
+    }
+}
+
+fn status_code(st: i32) -> i32 {
+    if st & 0x7f != 0 {
+        128 + (st & 0x7f)
+    } else {
+        (st >> 8) & 0xff
+    }
+}
+
+fn apply_redirects(t: &Toks, st: &Stage, tb: &[u8]) -> bool {
+    if st.rin >= 0 {
+        let p = t.word(st.rin as usize, tb);
+        match io::open(p, io::O_RDONLY, 0) {
+            Ok(f) => {
+                if io::dup2(f, io::Fd(0)).is_err() {
+                    return false;
+                }
+                let _ = io::close(f);
+            }
+            Err(e) => {
+                out(b"dashell: ");
+                out(p);
+                out(b": ");
+                out(e.name().as_bytes());
+                out(b"\n");
+                return false;
+            }
+        }
+    }
+    if st.rout >= 0 {
+        let p = t.word(st.rout as usize, tb);
+        let flags = io::O_WRONLY
+            | io::O_CREAT
+            | if st.append {
+                io::O_APPEND
+            } else {
+                io::O_TRUNC
+            };
+        match io::open(p, flags, 0o644) {
+            Ok(f) => {
+                if io::dup2(f, io::Fd(1)).is_err() {
+                    return false;
+                }
+                let _ = io::close(f);
+            }
+            Err(e) => {
+                out(b"dashell: ");
+                out(p);
+                out(b": ");
+                out(e.name().as_bytes());
+                out(b"\n");
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn child_reset_signals() {
+    let dfl = SigAction::dfl();
+    unsafe { signal::sigaction(signal::SIGINT, &dfl, None) }.ok();
+    unsafe { signal::sigaction(signal::SIGQUIT, &dfl, None) }.ok();
+}
+
+fn run_stage(t: &Toks, st: &Stage, env: &mut Env, tb: &[u8]) -> i32 {
+    if st.words == 0 {
+        return 0;
+    }
+    let name = t.word(st.first, tb);
+    if is_builtin(name) {
+        let words = words_of(t, st, tb);
+        return builtin_run(name, &words[..st.words], env);
+    }
+    let mut argbuf = [0u8; ARG_MAX];
+    let mut pathbuf = [0u8; PATH_MAX];
+    exec_external(t, st, env, tb, &mut argbuf, &mut pathbuf)
+}
+
+fn run_command(t: &Toks, cmd: &Cmd, env: &mut Env, tb: &[u8]) -> i32 {
+    if cmd.n == 0 {
+        return 0;
+    }
+    let first_name = t.word(cmd.st[0].first, tb);
+    if !cmd.bg
+        && cmd.n == 1
+        && cmd.st[0].rin < 0
+        && cmd.st[0].rout < 0
+        && cmd.st[0].rerr < 0
+        && is_builtin(first_name)
+    {
+        let words = words_of(t, &cmd.st[0], tb);
+        return builtin_run(first_name, &words[..cmd.st[0].words], env);
+    }
+    let mut pids: [i32; STAGE_MAX] = [0; STAGE_MAX];
+    let mut npids = 0usize;
+    let mut prev_r: Option<Fd> = None;
+    let mut fork_err = false;
+    let mut i = 0;
+    while i < cmd.n {
+        let next = if i + 1 < cmd.n { io::pipe().ok() } else { None };
+        match unsafe { process::fork() } {
+            Ok(0) => {
+                if let Some((r, _)) = next {
+                    let _ = io::close(r);
+                }
+                if let Some(r) = prev_r {
+                    let _ = io::dup2(r, io::Fd(0));
+                    let _ = io::close(r);
+                }
+                if let Some((_, w)) = next {
+                    let _ = io::dup2(w, io::Fd(1));
+                    let _ = io::close(w);
+                }
+                if !apply_redirects(t, &cmd.st[i], tb) {
+                    process::exit(1)
+                }
+                child_reset_signals();
+                let code = run_stage(t, &cmd.st[i], env, tb);
+                process::exit(code & 0xff)
+            }
+            Ok(p) => {
+                pids[npids] = p as i32;
+                npids += 1;
+                if let Some(r) = prev_r {
+                    let _ = io::close(r);
+                }
+                prev_r = match next {
+                    Some((r, w)) => {
+                        let _ = io::close(w);
+                        Some(r)
+                    }
+                    None => None,
+                };
+                i += 1;
+            }
+            Err(_) => {
+                if let Some((r, w)) = next {
+                    let _ = io::close(r);
+                    let _ = io::close(w);
+                }
+                if let Some(r) = prev_r {
+                    let _ = io::close(r);
+                }
+                fork_err = true;
+                break;
+            }
+        }
+    }
+    if let Some(r) = prev_r {
+        let _ = io::close(r);
+    }
+    if fork_err {
+        out(b"dashell: fork failed\n");
+        return LAST_STATUS.load(Ordering::Relaxed);
+    }
+    if !cmd.bg {
+        let mut code = 0;
+        let mut j = 0;
+        while j < npids {
+            if let Ok((_, st)) = process::wait4(pids[j], 0) {
+                if j + 1 == npids {
+                    code = status_code(st);
+                }
+            }
+            j += 1;
+        }
+        return code;
+    }
+    if npids > 0 {
+        out(b"[");
+        write_num(pids[npids - 1] as u64);
+        out(b"]\n");
+    }
+    0
+}
+
+fn seg_end(line: &[u8], start: usize) -> usize {
+    let mut i = start;
+    let mut sq = false;
+    let mut dq = false;
+    while i < line.len() {
+        let c = line[i];
+        if sq {
+            if c == b'\'' {
+                sq = false;
+            }
+        } else if dq {
+            if c == b'\\' {
+                i += 1;
+            } else if c == b'"' {
+                dq = false;
+            }
+        } else {
+            match c {
+                b'\'' => sq = true,
+                b'"' => dq = true,
+                b';' | b'&' | b'\n' => return i,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    line.len()
+}
+
+fn run_line(line: &[u8], env: &mut Env, tb: &mut [u8]) {
+    let mut start = 0usize;
+    while start < line.len() {
+        let end = seg_end(line, start);
+        let mut stop = end;
+        if stop < line.len() && line[stop] != b'\n' {
+            stop += 1;
+        }
+        if stop > start {
+            let t = tokenize(&line[start..stop], tb, env);
+            let tlen = t.tb_len;
+            let mut pos = 0usize;
+            while pos < t.n {
+                match parse_command(&t, &mut pos) {
+                    Ok(Some(cmd)) => {
+                        let code = run_command(&t, &cmd, env, &tb[..tlen]);
+                        LAST_STATUS.store(code, Ordering::Relaxed);
+                    }
+                    Ok(None) => {}
+                    Err(()) => {
+                        out(b"dashell: syntax error\n");
+                        LAST_STATUS.store(2, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        start = end + 1;
+    }
+}
+
+fn read_line(buf: &mut [u8]) -> Option<usize> {
+    let mut n = 0usize;
+    loop {
+        if n >= buf.len() {
+            return Some(n);
+        }
+        let mut one = [0u8; 1];
+        match io::read(io::Fd(0), &mut one) {
+            Ok(0) => return if n == 0 { None } else { Some(n) },
+            Ok(_) => {
+                if one[0] == b'\n' {
+                    return Some(n);
+                }
+                if one[0] != b'\r' {
+                    buf[n] = one[0];
+                    n += 1;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn rust_main() -> ! {
+    let args = unsafe { Args::from_sp(INIT_RSP.load(Ordering::Relaxed)) };
+    let mut env = Env::new(&args);
+    let ign = SigAction::ign();
+    unsafe { signal::sigaction(signal::SIGINT, &ign, None) }.ok();
+    unsafe { signal::sigaction(signal::SIGQUIT, &ign, None) }.ok();
+    let mut line = [0u8; LINE_MAX];
+    let mut tb = [0u8; TOKBUF_MAX];
+    if args.argc() >= 3 && unsafe { args.arg(1) } == Some(b"-c") {
+        let cmd = unsafe { args.arg(2) }.unwrap_or(b"");
+        run_line(cmd, &mut env, &mut tb);
+        let code = LAST_STATUS.load(Ordering::Relaxed);
+        process::exit(code & 0xff)
+    }
+    loop {
+        out(b"$ ");
+        match read_line(&mut line) {
+            None => {
+                out(b"\n");
+                let code = LAST_STATUS.load(Ordering::Relaxed);
+                process::exit(code & 0xff)
+            }
+            Some(n) => {
+                run_line(&line[..n], &mut env, &mut tb);
+            }
+        }
+    }
+}
