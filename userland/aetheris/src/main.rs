@@ -5,6 +5,7 @@ use core::arch::global_asm;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use kurogane::env::Args;
+use kurogane::fs;
 use kurogane::io::{self};
 use kurogane::process;
 use kurogane::signal::{self, SigAction};
@@ -140,13 +141,14 @@ fn init_test() -> ! {
     let _ = io::write(io::STDOUT, b"init ok\n");
     flush_delay();
     process::exit(0)
-}
-
-fn init_main() -> ! {
+}fn init_main() -> ! {
     mounts();
     ignore_boot_signals();
+    if cmdline_has(b"silex-pivot") {
+        pivot_main();
+    }
     if cmdline_has(b"silex-test") {
-        init_checks();
+        boot_checks();
         let _ = io::write(io::STDOUT, b"init ok\n");
         flush_delay();
         process::exit(0)
@@ -198,10 +200,80 @@ fn shell_loop() -> ! {
     }
 }
 
+fn root_dev(buf: &mut [u8]) -> Option<usize> {
+    let fd = io::open(b"/proc/cmdline\0", io::O_RDONLY, 0).ok()?;
+    let mut cl = [0u8; 512];
+    let n = io::read(fd, &mut cl).unwrap_or(0);
+    let _ = io::close(fd);
+    let hay = &cl[..n];
+    for key in [&b"pivotroot="[..], b"root="] {
+        let klen = key.len();
+        let mut i = 0;
+        while i + klen <= hay.len() {
+            if &hay[i..i + klen] == key {
+                let start = i + klen;
+                let mut end = start;
+                while end < hay.len() && hay[end] != b' ' && hay[end] != b'\n' && hay[end] != b'\r' {
+                    end += 1;
+                }
+                if end > start && end - start <= buf.len() {
+                    buf[..end - start].copy_from_slice(&hay[start..end]);
+                    return Some(end - start);
+                }
+                return None;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn die(msg: &[u8]) -> ! {
+    let _ = io::write(io::STDERR, msg);
+    flush_delay();
+    process::exit(1)
+}
+
+fn pivot_main() -> ! {
+    let mut dev = [0u8; 32];
+    let dev_len = match root_dev(&mut dev) {
+        Some(l) => l,
+        None => die(b"aetheris: pivot: no root= in cmdline\n"),
+    };
+    let _ = fs::mkdir(b"/new\0", 0o755);
+    if fs::mount(&dev[..dev_len], b"/new\0", b"ext4\0", 0, b"").is_err() {
+        die(b"aetheris: pivot: ext4 mount failed\n");
+    }
+    let _ = io::write(io::STDOUT, b"pivot mount ok\n");
+    if fs::mkdir(b"/new/old\0", 0o755).is_err() {
+        die(b"aetheris: pivot: mkdir /new/old failed\n");
+    }
+    if fs::chdir(b"/new\0").is_err() {
+        die(b"aetheris: pivot: chdir /new failed\n");
+    }
+    if fs::pivot_root(b".\0", b"/new/old\0").is_err() {
+        die(b"aetheris: pivot_root failed\n");
+    }
+    let _ = io::write(io::STDOUT, b"pivot ok\n");
+    let a0 = b"init\0";
+    let argv: [*const u8; 2] = [a0.as_ptr(), core::ptr::null()];
+    let envp: [*const u8; 1] = [core::ptr::null()];
+    let _ = io::write(io::STDOUT, b"pivot exec\n");
+    unsafe { process::execve(b"/init\0", &argv, &envp) }.ok();
+    die(b"aetheris: pivot: exec /init failed\n")
+}
+
 fn init_checks() {
     signal_check();
     readdir_check();
     exec_check(b"init child ok");
+    sleep_check();
+    preempt_check();
+}
+
+fn boot_checks() {
+    init_checks();
+    reaper_check();
 }
 
 fn signal_check() {
@@ -232,6 +304,79 @@ fn sleep_check() {
     } else {
         fail(b"sleep");
     }
+}
+
+fn preempt_check() {
+    let mut pids = [0i32; 4];
+    for slot in pids.iter_mut() {
+        match unsafe { process::fork() } {
+            Ok(0) => {
+                let t0 = rdtsc();
+                while rdtsc().wrapping_sub(t0) < 20_000_000 {}
+                process::exit(0)
+            }
+            Ok(p) => *slot = p as i32,
+            Err(_) => fail(b"preempt"),
+        }
+    }
+    for pid in pids {
+        match process::wait4(pid, 0) {
+            Ok((_, st)) if process::exit_code(st) == 0 => {}
+            _ => fail(b"preempt"),
+        }
+    }
+    let _ = io::write(io::STDOUT, b"preempt ok\n");
+}
+
+fn reaper_check() {
+    let spinner = match unsafe { process::fork() } {
+        Ok(0) => {
+            let t0 = rdtsc();
+            while rdtsc().wrapping_sub(t0) < 10_000_000 {}
+            process::exit(5)
+        }
+        Ok(p) => p as i32,
+        Err(_) => fail(b"reaper"),
+    };
+    let _ = spinner;
+    for i in 1..=16u64 {
+        match unsafe { process::fork() } {
+            Ok(0) => match unsafe { process::fork() } {
+                Ok(0) => {
+                    time::nanosleep(&Timespec::from_millis(20)).ok();
+                    process::exit(100)
+                }
+                Ok(_) => process::exit((i & 0x7f) as i32),
+                Err(_) => process::exit(1),
+            },
+            Ok(_) => {}
+            Err(_) => fail(b"reaper"),
+        }
+    }
+    let mut reaped = 0usize;
+    let mut codes_ok = true;
+    loop {
+        match process::wait4(-1, 0) {
+            Ok((_, st)) => {
+                reaped += 1;
+                let c = process::exit_code(st);
+                let known = process::signaled(st)
+                    || c == 0
+                    || c == 5
+                    || c == 100
+                    || (1..=16).contains(&c);
+                if !known {
+                    codes_ok = false;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if reaped != 33 || !codes_ok {
+        print_num(b"reaper reaped ", reaped as u64, b"\n");
+        fail(b"reaper");
+    }
+    let _ = io::write(io::STDOUT, b"reaper ok\n");
 }
 
 fn readdir_check() {

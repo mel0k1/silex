@@ -20,7 +20,9 @@ pub mod nr {
     pub const WAIT4: usize = 61;
     pub const KILL: usize = 62;
     pub const CHDIR: usize = 80;
+    pub const MKDIR: usize = 83;
     pub const GETPPID: usize = 110;
+    pub const PIVOT_ROOT: usize = 155;
     pub const CHROOT: usize = 161;
     pub const MOUNT: usize = 165;
     pub const UMOUNT2: usize = 166;
