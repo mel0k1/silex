@@ -241,8 +241,12 @@ fn pivot_main() -> ! {
         None => die(b"aetheris: pivot: no root= in cmdline\n"),
     };
     let _ = fs::mkdir(b"/new\0", 0o755);
-    if fs::mount(&dev[..dev_len], b"/new\0", b"ext4\0", 0, b"").is_err() {
-        die(b"aetheris: pivot: ext4 mount failed\n");
+    if let Err(e) = fs::mount(&dev[..dev_len], b"/new\0", b"ext4\0", 0, b"") {
+        let _ = io::write(io::STDERR, b"aetheris: pivot: ext4 mount failed: ");
+        let _ = io::write(io::STDERR, e.name().as_bytes());
+        let _ = io::write(io::STDERR, b"\n");
+        flush_delay();
+        process::exit(1)
     }
     let _ = io::write(io::STDOUT, b"pivot mount ok\n");
     if fs::mkdir(b"/new/old\0", 0o755).is_err() {
