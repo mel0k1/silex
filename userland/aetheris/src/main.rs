@@ -257,12 +257,13 @@ fn pivot_main() -> ! {
         die(b"aetheris: pivot_root failed\n");
     }
     let _ = io::write(io::STDOUT, b"pivot ok\n");
-    let a0 = b"init\0";
+    let a0 = b"init2\0";
     let argv: [*const u8; 2] = [a0.as_ptr(), core::ptr::null()];
-    let envp: [*const u8; 1] = [core::ptr::null()];
+    let e0 = b"PATH=/bin\0";
+    let envp: [*const u8; 2] = [e0.as_ptr(), core::ptr::null()];
     let _ = io::write(io::STDOUT, b"pivot exec\n");
-    unsafe { process::execve(b"/init\0", &argv, &envp) }.ok();
-    die(b"aetheris: pivot: exec /init failed\n")
+    unsafe { process::execve(b"/init2\0", &argv, &envp) }.ok();
+    die(b"aetheris: pivot: exec /init2 failed\n")
 }
 
 fn init_checks() {

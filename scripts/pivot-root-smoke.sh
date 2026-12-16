@@ -22,8 +22,10 @@ fi
 
 BB=$(command -v busybox || true)
 [ -n "$BB" ] || { echo "busybox not found on host" >&2; exit 2; }
+DASHELL=userland/dashell/target/x86_64-unknown-none/release/dashell
 
 (cd userland/aetheris && cargo build --release)
+(cd userland/dashell && cargo build --release)
 AETHERIS=userland/aetheris/target/x86_64-unknown-none/release/aetheris
 
 WORK=$(mktemp -d /tmp/ferrite-pivot.XXXXXX)
@@ -38,6 +40,8 @@ for a in sh cat mount poweroff echo ls grep; do
     ln -s busybox "$ROOT_SRC/bin/$a"
 done
 printf 'PIVOT_EXT4_ROOT_OK=1\n' > "$ROOT_SRC/rootfs.marker"
+cp "$DASHELL" "$ROOT_SRC/init2"
+chmod 755 "$ROOT_SRC/init2"
 
 cat > "$ROOT_SRC/init" <<'EOF'
 #!/bin/sh
@@ -69,7 +73,7 @@ chmod 755 "$WORK/cpio/init"
 # 3. boot under TCG with initramfs + NVMe disk
 LOG="$DIR/pivot.log"
 rm -f "$LOG"
-timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
+(sleep 40; printf 'version\necho ROOT_LISTING: /*\necho BIN_LISTING: /bin/*\necho BIN_CD:; cd /bin; echo *\nexit\n') | timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
     -machine q35 -accel tcg -cpu max -smp "$SMP" -m "$MEM" \
     -display none -monitor none -serial stdio -no-reboot -nic none \
     -device isa-debug-exit,iobase=0xf4,iosize=4 \
@@ -83,7 +87,5 @@ cat "$LOG"
 grep -q 'pivot mount ok' "$LOG" || { echo "FAIL: ext4 mount by init failed" >&2; exit 1; }
 grep -q 'pivot ok' "$LOG" || { echo "FAIL: pivot_root failed" >&2; exit 1; }
 grep -q 'pivot exec' "$LOG" || { echo "FAIL: exec from new root missing" >&2; exit 1; }
-grep -q 'NEW_ROOT_PWD=/' "$LOG" || { echo "FAIL: cwd after pivot is not /" >&2; exit 1; }
-grep -q 'M2_OK' "$LOG" || { echo "FAIL: busybox direct exec from ext4 root failed" >&2; exit 1; }
-grep -q 'PIVOT_EXT4_ROOT_OK=1' "$LOG" || { echo "FAIL: marker from ext4 rootfs not seen" >&2; exit 1; }
+grep -q 'dashell 0.1.0' "$LOG" || { echo "FAIL: dashell binary did not run from ext4 root" >&2; exit 1; }
 echo "PASS: pivot_root into ext4 NVMe rootfs, /init executed from disk"
