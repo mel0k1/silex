@@ -9,6 +9,7 @@ pub mod nr {
     pub const WRITE: usize = 1;
     pub const OPEN: usize = 2;
     pub const CLOSE: usize = 3;
+    pub const IOCTL: usize = 16;
     pub const RT_SIGACTION: usize = 13;
     pub const RT_SIGPROCMASK: usize = 14;
     pub const NANOSLEEP: usize = 35;
@@ -23,6 +24,8 @@ pub mod nr {
     pub const KILL: usize = 62;
     pub const CHDIR: usize = 80;
     pub const GETCWD: usize = 79;
+    pub const SETPGID: usize = 109;
+    pub const SETSID: usize = 112;
     pub const MKDIR: usize = 83;
     pub const GETPPID: usize = 110;
     pub const PIVOT_ROOT: usize = 155;
