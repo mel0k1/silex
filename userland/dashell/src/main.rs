@@ -954,7 +954,15 @@ fn read_line(buf: &mut [u8]) -> Option<usize> {
                     n += 1;
                 }
             }
-            Err(_) => return None,
+            Err(e) => {
+                if e.0 == 4 {
+                    continue;
+                }
+                out(b"dashell: read: ");
+                out(e.name().as_bytes());
+                out(b"\n");
+                return None;
+            }
         }
     }
 }
