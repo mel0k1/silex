@@ -1,0 +1,16 @@
+/target
+/loader/target
+/tools/ferrite-model/target
+/tools/ferrite-model/Cargo.lock
+/user/settings/target
+/user/settings/Cargo.lock
+/user/yapyap/target
+/user/yapyap/Cargo.lock
+/build
+/.claude/
+third_party/smoltcp/Cargo.lock
+*.ppm
+*.raw
+.DS_Store
+/bench/userland-gauntlet/cache/
+

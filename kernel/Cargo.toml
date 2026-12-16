@@ -1,0 +1,31 @@
+[package]
+name = "ferrite"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "ferrite"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+
+nvidia = []
+
+
+
+nvdriver = []
+
+prof = []
+
+pgo = []
+
+lockdep = []
+
+[dependencies]
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+ruzstd = { version = "0.9.1", default-features = false, features = ["hash"] }
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "multicast", "iface-max-multicast-group-count-32", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "segmentation-offload", "async"] }
+
