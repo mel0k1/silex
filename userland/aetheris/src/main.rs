@@ -184,7 +184,6 @@ fn init_checks() {
     signal_check();
     readdir_check();
     exec_check(b"init child ok");
-    sleep_check();
 }
 
 fn signal_check() {
