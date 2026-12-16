@@ -29,6 +29,8 @@
 | kernel/ | no_std ядро на Rust: arch, mm, task, fs, syscall, net, nvme, usb, sound, drm, nvidia |
 | loader/ | UEFI-загрузчик, передаёт управление ядру через PVH |
 | vdso/ | vDSO: clock_gettime, gettimeofday, time, getcpu, getrandom |
+| userland/kurogane/ | базовая библиотека вместо glibc и musl: сырые syscall и safe API |
+| userland/aetheris/ | будущий init системы, каркас с smoke-проверкой |
 | tests/ | регрессионные тесты ABI, звук, бенчмарки |
 | tools/ferrite-model/ | модели Loom и формальные проверки |
 | third_party/smoltcp/ | форк smoltcp с ограничением частоты neighbor discovery |
@@ -49,7 +51,24 @@ cargo build --release
 cargo build --release --manifest-path loader/Cargo.toml
 ```
 
-Обе сборки проверяются в CI при каждом пуше.
+Обе сборки и smoke userland проверяются в CI при каждом пуше.
+
+## Userland
+
+Пользовательский мир Silex свой, на Rust. Ядро остаётся совместимым с Linux ABI, поэтому чужие статические бинарники по-прежнему запускаются, но наши программы libc не используют.
+
+- userland/kurogane - базовая библиотека вместо glibc и musl. Прямые системные вызовы Linux ABI из Rust через инструкцию syscall, поверх них безопасный API: файлы, процессы, errno, разбор argv. Части std замещаются по мере роста.
+- userland/aetheris - будущий init системы. Сейчас каркас: точка входа _start без crt, разбор argv, режим smoke, который на живом ядре или на любом Linux-хосте проверяет fork, wait4, execve и чтение файлов, при успехе выходит с кодом 0.
+
+Готовые Rust-библиотеки уровня libc существуют (relibc, rustix), но базу делаем свою: она маленькая, прозрачная и растёт ровно под нужды Silex.
+
+Сборка и smoke на любой Linux-машине, ядро Silex для этого не нужно:
+
+```sh
+cd userland/aetheris
+cargo build --release
+./target/x86_64-unknown-none/release/aetheris --smoke
+```
 
 ## Запуск
 
