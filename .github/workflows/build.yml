@@ -40,3 +40,21 @@ jobs:
           workspaces: loader -> target
       - name: build loader
         run: cargo build --release --manifest-path loader/Cargo.toml
+
+  userland:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-11
+          targets: x86_64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: userland/aetheris -> target
+      - name: build userland
+        working-directory: userland/aetheris
+        run: cargo build --release
+      - name: userland smoke
+        working-directory: userland/aetheris
+        run: ./target/x86_64-unknown-none/release/aetheris --smoke
