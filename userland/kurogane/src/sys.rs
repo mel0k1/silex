@@ -25,6 +25,22 @@ pub mod nr {
     pub const EXIT: usize = 60;
     pub const WAIT4: usize = 61;
     pub const KILL: usize = 62;
+    pub const SOCKET: usize = 41;
+    pub const CONNECT: usize = 42;
+    pub const ACCEPT: usize = 43;
+    pub const SENDTO: usize = 44;
+    pub const RECVFROM: usize = 45;
+    pub const SENDMSG: usize = 46;
+    pub const RECVMSG: usize = 47;
+    pub const SHUTDOWN: usize = 48;
+    pub const BIND: usize = 49;
+    pub const LISTEN: usize = 50;
+    pub const GETSOCKNAME: usize = 51;
+    pub const GETPEERNAME: usize = 52;
+    pub const SOCKETPAIR: usize = 53;
+    pub const SETSOCKOPT: usize = 54;
+    pub const GETSOCKOPT: usize = 55;
+    pub const ACCEPT4: usize = 288;
     pub const CHDIR: usize = 80;
     pub const GETCWD: usize = 79;
     pub const SETPGID: usize = 109;
@@ -164,4 +180,25 @@ pub fn cvt(ret: Raw) -> Result<usize, Errno> {
     } else {
         Ok(ret as usize)
     }
+}
+
+#[inline]
+pub unsafe fn syscall6(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> Raw {
+    let ret: Raw;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") n as Raw => ret,
+            inlateout("rdi") a1 as Raw => _,
+            inlateout("rsi") a2 as Raw => _,
+            inlateout("rdx") a3 as Raw => _,
+            inlateout("r10") a4 as Raw => _,
+            inlateout("r8") a5 as Raw => _,
+            inlateout("r9") a6 as Raw => _,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    ret
 }
