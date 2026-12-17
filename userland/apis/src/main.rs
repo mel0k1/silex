@@ -511,6 +511,10 @@ fn ps() -> i32 {
     let mut j = 0;
     while j < n {
         let pid = unsafe { num1_at(j) };
+        if pid <= 0 {
+            j += 1;
+            continue;
+        }
         let mut sbuf = [0u8; 1024];
         let mut path = [0u8; 64];
         let mut tmp = [0u8; 20];
@@ -547,6 +551,10 @@ fn ps() -> i32 {
                 }
             }
             Err(e) => {
+                if e.0 == 2 || e.0 == 3 {
+                    j += 1;
+                    continue;
+                }
                 err_msg(b"ps", &path[..pl], e);
                 rc = 1;
             }

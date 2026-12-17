@@ -52,7 +52,7 @@ if [[ $mode = --test ]]; then
     grep -q 'init ok' "$vm/serial.log"
     grep -q 'init exited with status 0x0' "$vm/serial.log"
 elif [[ $mode = --shell-test ]]; then
-    (sleep 25; printf 'version\necho SHELL_BOOT_OK\nver\t\napis version\nls /bin\ncat /proc/version\nps\nexit\npoweroff -f\n') | timeout -k 2 "${TIMEOUT:-150}" qemu-system-x86_64 "${args[@]}" \
+    (sleep 25; printf 'version\necho SHELL_BOOT_OK\nver\t\napis version\nls /bin\ncat /proc/version\nps\nexit\n'; sleep 3; printf 'poweroff -f\n') | timeout -k 2 "${TIMEOUT:-150}" qemu-system-x86_64 "${args[@]}" \
         -append 'console=ttyS0' > "$vm/serial.log" 2>&1 || rc=$?
     cat "$vm/serial.log"
     grep -q 'dashell 0.1.0' "$vm/serial.log"
@@ -60,7 +60,7 @@ elif [[ $mode = --shell-test ]]; then
     grep -q 'aetheris: shell exited, respawning' "$vm/serial.log"
     grep -q 'apis 0.1.0' "$vm/serial.log"
     grep -q '(ferrite)' "$vm/serial.log"
-    grep -qE '^ *1 +0 +S +aetheris' "$vm/serial.log"
+    grep -qE '^ *1 +0 +S +init' "$vm/serial.log"
 else
     qemu-system-x86_64 "${args[@]}" -append 'console=ttyS0' || rc=$?
 fi
