@@ -527,11 +527,8 @@ pub fn pivot_root(new_root: &[u8], put_old: &[u8]) -> KResult<()> {
         }
         g.root = new_inode;
         g.root_path = b"/".to_vec();
-        
-        
-        
-        
-        g.chrooted.store(false, core::sync::atomic::Ordering::Release);
+
+        g.chrooted.store(true, core::sync::atomic::Ordering::Release);
     }
     cur.custom_vfs.store(true, core::sync::atomic::Ordering::Release);
     Ok(())
