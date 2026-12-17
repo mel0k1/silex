@@ -13,9 +13,9 @@
 
 ## Веха 1. Паритет юзерленда
 
-- dashell: операторы && и ||, heredoc, встроенные test и [, задания jobs/fg/bg со стопом по ^Z — сделаны. Дальше: wait и мелкий POSIX-паритет по мере надобности.
-- apis: ln, chmod, date, sleep, sort, uniq, df, du, find, xargs и kill сделаны, каждый со smoke-строкой в CI.
-- kurogane: mmap и brk, munmap, poll и select, флаги у pipe2; попутно добавились link, symlink, readlink, chmod, statfs и kill. Теперь и сетевой слой: socket, bind, listen, accept, connect, send/recv с адресами, socketpair, shutdown, sockopt, sockaddr-структуры и inet_pton/ntop, прикрытые nettest-бинарем.
+- dashell: операторы && и ||, heredoc, встроенные test и [, задания jobs/fg/bg и wait со стопом по ^Z — сделаны. Дальше: мелкий POSIX-паритет по мере надобности.
+- apis: ln, chmod, date, sleep, sort, uniq, df, du, find, xargs, kill, pidof и netcat (TCP-клиент и -l по kurogane::net) сделаны, каждый со smoke-строкой в CI.
+- kurogane: mmap и brk, munmap, poll и select, флаги у pipe2; попутно добавились link, symlink, readlink, chmod, statfs и kill. Сетевой слой готов: socket, bind, listen, accept, connect, send/recv с адресами, socketpair, shutdown, sockopt, sockaddr-структуры и inet_pton/ntop; nettest гоняет TCP/UDP loopback на хосте и в госте.
 - Готовность: новые функции прикрыты хост-тестами, сцены scripts/silex-boot.sh растут вместе с кодом.
 
 ## Веха 2. Сеть в юзерленде
