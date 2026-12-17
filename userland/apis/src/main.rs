@@ -2113,6 +2113,14 @@ fn version() -> i32 {
     0
 }
 
+fn true_cmd() -> i32 {
+    0
+}
+
+fn false_cmd() -> i32 {
+    1
+}
+
 fn chmod_cmd(args: &Args, first: usize) -> i32 {
     let argc = args.argc();
     if first >= argc {
@@ -3104,7 +3112,7 @@ fn xargs_cmd(args: &Args, first: usize) -> i32 {
 }
 
 fn usage() -> i32 {
-    err_out(b"apis: cat, chmod, cp, date, df, du, echo, env, find, free, grep, head, kill, ln, ls, mkdir, mv, ps, poweroff, reboot, rm, sleep, sort, sync, tail, touch, uniq, uptime, version, wc, xargs\n");
+    err_out(b"apis: cat, chmod, cp, date, df, du, echo, env, false, find, free, grep, head, kill, ln, ls, mkdir, mv, ps, poweroff, reboot, rm, sleep, sort, sync, tail, touch, true, uniq, uptime, version, wc, xargs\n");
     1
 }
 
@@ -3136,6 +3144,8 @@ fn rust_main() -> i32 {
         echo(&args, first)
     } else if eq(name, b"env") {
         env_cmd(&args, first)
+    } else if eq(name, b"false") {
+        false_cmd()
     } else if eq(name, b"find") {
         find_cmd(&args, first)
     } else if eq(name, b"free") {
@@ -3172,6 +3182,8 @@ fn rust_main() -> i32 {
         tail(&args, first)
     } else if eq(name, b"touch") {
         touch_cmd(&args, first)
+    } else if eq(name, b"true") {
+        true_cmd()
     } else if eq(name, b"uniq") {
         uniq_cmd(&args, first)
     } else if eq(name, b"uptime") {

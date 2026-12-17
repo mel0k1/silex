@@ -112,6 +112,9 @@ jobs:
           $D date +%s | grep -qE '^[0-9]+$'
           $D date | grep -qE '^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) '
           $D sleep 0.1
+          $D true
+          if $D false; then exit 1; else test $? -eq 1; fi
+          $D true && $D false || echo and-or-true-false | grep -q and-or-true-false
           printf 'b\na\nc\n' | $D sort | head -1 | grep -q '^a$'
           printf 'b\na\nc\n' | $D sort -r | head -1 | grep -q '^c$'
           printf '10\n9\n100\n' | $D sort -n | head -1 | grep -q '^9$'
