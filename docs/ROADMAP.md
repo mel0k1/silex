@@ -20,10 +20,11 @@
 
 ## Веха 2. Сеть в юзерленде
 
-- kurogane: socket, bind, listen, accept, connect, sendto, recvfrom для AF_UNIX и AF_INET.
-- DNS читает /proc/net/pnp, туда ядро кладёт адрес DHCP.
-- apis: nc и wget для простых передач.
-- Готовность: в госте wget забирает файл с хоста, nc соединяет два процесса.
+- kurogane: socket, bind, listen, accept, connect, sendto, recvfrom для AF_UNIX и AF_INET, poll с PollFd, IP_ADD/DROP_MEMBERSHIP с IpMreq.
+- DNS-резолвер в kurogane::dns: имена из /proc/net/pnp (гость) или /etc/resolv.conf (хост), UDP-запрос A на :53 c poll-таймаутом, парс ответа с компрессией имён.
+- apis: netcat готов — дуплекс через poll без fork (stdin↔socket, полузакрытие SHUT_WR), имена резолвятся через kurogane::dns; wget остаётся.
+- Ядро: multicast-кадры лупятся локально (is_mcast_frame в Tx::consume), join группы через sockopt; nettest гоняет UDP multicast loopback и DNS на хосте и в госте.
+- Готовность: nc соединяет два процесса на хосте и в госте; wget забирает файл с хоста — следующий шаг.
 
 ## Веха 3. Релизы и образ диска
 

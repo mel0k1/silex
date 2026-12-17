@@ -161,10 +161,32 @@ jobs:
           pkill -f nettest || true
           test $RC -eq 0
           grep -q '^KURO_NET_OK$' /tmp/netout
+          grep -q '^KURO_NET_MC_OK$' /tmp/netout
           timeout 20 "$N" basic > /tmp/netout2 2>&1; RC=$?
           cat /tmp/netout2
           echo "nettest basic rc=$RC"
           pkill -f nettest || true
+          test $RC -eq 0
+          python3 - <<'PY' &
+          import socket, struct
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          s.bind(("127.0.0.1", 53))
+          while True:
+              d, a = s.recvfrom(512)
+              tid = d[:2]
+              i = 12
+              while i < len(d) and d[i] != 0:
+                  i += 1 + d[i]
+              qend = i + 5
+              resp = tid + b"\x84\x00" + d[4:6] + b"\x00\x01\x00\x00\x00\x00" + d[12:qend] + b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + bytes([1, 2, 3, 4])
+              s.sendto(resp, a)
+          PY
+          DNSPID=$!
+          sleep 0.3
+          timeout 20 "$N" dns 127.0.0.1 > /tmp/dnsout 2>&1; RC=$?
+          cat /tmp/dnsout
+          echo "nettest dns rc=$RC"
+          kill $DNSPID 2>/dev/null || true
           test $RC -eq 0
       - name: dashell smoke
         working-directory: userland/dashell
