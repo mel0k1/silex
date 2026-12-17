@@ -45,6 +45,7 @@ printf 'WGET_BODY_OK\nserved-over-slirp\n' > "$vm/www/hello.txt"
 HTTPPID=$!
 trap 'kill $HTTPPID 2>/dev/null || true; rm -rf -- "$vm"' EXIT
 sleep 0.4
+curl -s http://127.0.0.1:24690/hello.txt | grep -q WGET_BODY_OK || echo HOST_HTTP_FAIL
 if command -v cpio >/dev/null 2>&1; then
     (cd "$vm/root"; find . | sort | cpio -o -H newc -R 0:0 --quiet) > "$vm/root.cpio"
 else
@@ -57,8 +58,12 @@ rc=0
     sleep 6
     printf 'nettest dnsauto example.com\n'
     sleep 3
+    printf 'apis netcat 10.0.2.2 24690 </dev/null\n'
+    sleep 4
     printf 'apis wget http://10.0.2.2:24690/hello.txt\n'
     sleep 5
+    printf 'apis wget http://example.com -O /tmp/e.html\n'
+    sleep 8
     printf 'apis cat /hello.txt\n'
     sleep 3
     printf 'apis cat /etc/resolv.conf\n'
@@ -75,6 +80,8 @@ rc=0
     -append 'console=ttyS0 ip=dhcp' > "$vm/serial.log" 2>&1 || rc=$?
 cat "$vm/serial.log"
 echo "netboot qemu rc=$rc"
+echo "--- http server log:"
+cat "$vm/http.log" 2>/dev/null || true
 set +e
 gfail=0
 grep -q 'mount proc ok' "$vm/serial.log" || { echo "GREPFAIL: mounts"; gfail=1; }
