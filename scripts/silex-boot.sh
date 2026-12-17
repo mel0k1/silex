@@ -85,39 +85,45 @@ elif [[ $mode = --shell-test ]]; then
     ) | timeout -k 2 "${TIMEOUT:-150}" qemu-system-x86_64 "${args[@]}" \
         -append 'console=ttyS0' > "$vm/serial.log" 2>&1 || rc=$?
     cat "$vm/serial.log"
-    grep -q 'dashell 0.1.0' "$vm/serial.log"
-    grep -q 'SHELL_BOOT_OK' "$vm/serial.log"
-    grep -q 'aetheris: shell exited, respawning' "$vm/serial.log"
-    grep -q 'apis 0.1.0' "$vm/serial.log"
-    grep -q '^BEE_WORKS' "$vm/serial.log"
-    grep -q '^PIGEON=xx' "$vm/serial.log"
-    grep -q '(ferrite)' "$vm/serial.log"
-    grep -qE '^ *1 +0 +S +init' "$vm/serial.log"
-    grep -qE '^ +1 +1 +6 /etc/hostname' "$vm/serial.log"
-    grep -q '^silex' "$vm/serial.log"
-    grep -q '^1' "$vm/serial.log"
-    grep -q 'apis: ls: d1: ENOENT' "$vm/serial.log"
-    grep -q '^Mem:' "$vm/serial.log"
-    grep -q ' up ' "$vm/serial.log"
-    grep -q '^GUEST_AND_OK' "$vm/serial.log"
-    grep -q '^GUEST_HD_OK' "$vm/serial.log"
-    grep -qE '^1[0-9]{9}' "$vm/serial.log"
-    grep -qE '^/bin/cat[[:space:]]*$' "$vm/serial.log"
-    grep -qE '^silex[[:space:]]*$' "$vm/serial.log"
-    grep -qE '^      1 silex[[:space:]]*$' "$vm/serial.log"
-    grep -qE '^got a b[[:space:]]*$' "$vm/serial.log"
-    grep -qE '^[0-9]+[[:space:]]+/etc[[:space:]]*$' "$vm/serial.log"
-    grep -qE '[0-9]+% /[[:space:]]*$' "$vm/serial.log"
-    grep -q 'ESRCH' "$vm/serial.log"
-    grep -q '^BRACKET_OK' "$vm/serial.log"
-    grep -q '^NUM_OK' "$vm/serial.log"
-    grep -q '^TESTD_OK' "$vm/serial.log"
-    grep -q '^TESTNOT_OK' "$vm/serial.log"
-    grep -q 'Running  sleep 2 &' "$vm/serial.log"
-    grep -q '^sleep 2 &$' "$vm/serial.log"
-    grep -q 'Stopped  sleep 7' "$vm/serial.log"
-    grep -q '^sleep 7 &$' "$vm/serial.log"
-    grep -q 'Done  sleep 7' "$vm/serial.log"
+    echo "shell-test qemu rc=$rc"
+    set +e
+    gfail=0
+    grep -q 'dashell 0.1.0' "$vm/serial.log" || { echo "GREPFAIL: dashell-version"; gfail=1; }
+    grep -q 'SHELL_BOOT_OK' "$vm/serial.log" || { echo "GREPFAIL: SHELL_BOOT_OK"; gfail=1; }
+    grep -q 'aetheris: shell exited, respawning' "$vm/serial.log" || { echo "GREPFAIL: respawn"; gfail=1; }
+    grep -q 'apis 0.1.0' "$vm/serial.log" || { echo "GREPFAIL: apis-version"; gfail=1; }
+    grep -q '^BEE_WORKS' "$vm/serial.log" || { echo "GREPFAIL: BEE"; gfail=1; }
+    grep -q '^PIGEON=xx' "$vm/serial.log" || { echo "GREPFAIL: PIGEON"; gfail=1; }
+    grep -q '(ferrite)' "$vm/serial.log" || { echo "GREPFAIL: ferrite"; gfail=1; }
+    grep -qE '^ *1 +0 +S +init' "$vm/serial.log" || { echo "GREPFAIL: ps-init"; gfail=1; }
+    grep -qE '^ +1 +1 +6 /etc/hostname' "$vm/serial.log" || { echo "GREPFAIL: wc"; gfail=1; }
+    grep -q '^silex' "$vm/serial.log" || { echo "GREPFAIL: silex"; gfail=1; }
+    grep -q '^1' "$vm/serial.log" || { echo "GREPFAIL: one"; gfail=1; }
+    grep -q 'apis: ls: d1: ENOENT' "$vm/serial.log" || { echo "GREPFAIL: ENOENT"; gfail=1; }
+    grep -q '^Mem:' "$vm/serial.log" || { echo "GREPFAIL: Mem"; gfail=1; }
+    grep -q ' up ' "$vm/serial.log" || { echo "GREPFAIL: uptime"; gfail=1; }
+    grep -q '^GUEST_AND_OK' "$vm/serial.log" || { echo "GREPFAIL: AND"; gfail=1; }
+    grep -q '^GUEST_HD_OK' "$vm/serial.log" || { echo "GREPFAIL: HD"; gfail=1; }
+    grep -qE '^1[0-9]{9}' "$vm/serial.log" || { echo "GREPFAIL: date"; gfail=1; }
+    grep -qE '^/bin/cat[[:space:]]*$' "$vm/serial.log" || { echo "GREPFAIL: find-cat"; gfail=1; }
+    grep -qE '^silex[[:space:]]*$' "$vm/serial.log" || { echo "GREPFAIL: hostname"; gfail=1; }
+    grep -qE '^      1 silex[[:space:]]*$' "$vm/serial.log" || { echo "GREPFAIL: uniq"; gfail=1; }
+    grep -qE '^got a b[[:space:]]*$' "$vm/serial.log" || { echo "GREPFAIL: xargs"; gfail=1; }
+    grep -qE '^[0-9]+[[:space:]]+/etc[[:space:]]*$' "$vm/serial.log" || { echo "GREPFAIL: du"; gfail=1; }
+    grep -qE '[0-9]+% /[[:space:]]*$' "$vm/serial.log" || { echo "GREPFAIL: df"; gfail=1; }
+    grep -q 'ESRCH' "$vm/serial.log" || { echo "GREPFAIL: ESRCH"; gfail=1; }
+    grep -q '^BRACKET_OK' "$vm/serial.log" || { echo "GREPFAIL: BRACKET"; gfail=1; }
+    grep -q '^NUM_OK' "$vm/serial.log" || { echo "GREPFAIL: NUM"; gfail=1; }
+    grep -q '^TESTD_OK' "$vm/serial.log" || { echo "GREPFAIL: TESTD"; gfail=1; }
+    grep -q '^TESTNOT_OK' "$vm/serial.log" || { echo "GREPFAIL: TESTNOT"; gfail=1; }
+    grep -q 'Running  sleep 2 &' "$vm/serial.log" || { echo "GREPFAIL: jobs-running"; gfail=1; }
+    grep -q '^sleep 2 &$' "$vm/serial.log" || { echo "GREPFAIL: fg-echo"; gfail=1; }
+    grep -q 'Stopped  sleep 7' "$vm/serial.log" || { echo "GREPFAIL: stopped"; gfail=1; }
+    grep -q '^sleep 7 &$' "$vm/serial.log" || { echo "GREPFAIL: bg-echo"; gfail=1; }
+    grep -q 'Done  sleep 7' "$vm/serial.log" || { echo "GREPFAIL: done"; gfail=1; }
+    echo "shell-test greps gfail=$gfail"
+    set -e
+    if [[ $gfail != 0 ]]; then exit 9; fi
 else
     qemu-system-x86_64 "${args[@]}" -append 'console=ttyS0' || rc=$?
 fi
