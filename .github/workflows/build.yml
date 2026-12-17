@@ -73,6 +73,7 @@ jobs:
       - name: apis smoke
         working-directory: userland/apis
         run: |
+          set -x
           D=./target/x86_64-unknown-none/release/apis
           $D version | grep -q '^apis 0.1.0'
           echo APUSTEST > /tmp/apis-f
@@ -148,7 +149,7 @@ jobs:
       - name: boot smoke
         run: TIMEOUT=120 scripts/silex-boot.sh --test
       - name: shell boot smoke
-        run: TIMEOUT=150 scripts/silex-boot.sh --shell-test
+        run: BOOTTRACE=1 TIMEOUT=150 scripts/silex-boot.sh --shell-test
 
   boot-pivot:
     runs-on: ubuntu-latest
