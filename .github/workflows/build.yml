@@ -106,6 +106,9 @@ jobs:
           set -x
           D=./target/x86_64-unknown-none/release/dashell
           $D -c 'echo dashell ok' | grep -q 'dashell ok'
+          env | wc -l
+          $D -c 'echo PATH=[$PATH]'
+          $D -c 'env' | head -3
           $D -c 'echo p | cat' > /tmp/s2out || true
           cat /tmp/s2out
           grep -q '^p$' /tmp/s2out
