@@ -16,6 +16,11 @@ pub fn reboot(cmd: u32) -> Result<(), Errno> {
     sys::cvt(ret).map(|_| ())
 }
 
+pub fn sethostname(name: &[u8]) -> Result<(), Errno> {
+    let ret = unsafe { sys::syscall2(nr::SETHOSTNAME, name.as_ptr() as usize, name.len()) };
+    sys::cvt(ret).map(|_| ())
+}
+
 pub fn exit(code: i32) -> ! {
     unsafe { sys::syscall1(nr::EXIT_GROUP, code as usize) };
     loop {}

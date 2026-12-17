@@ -37,6 +37,7 @@ pub mod nr {
     pub const UMOUNT2: usize = 166;
     pub const GETDENTS64: usize = 217;
     pub const REBOOT: usize = 169;
+    pub const SETHOSTNAME: usize = 170;
     pub const EXIT_GROUP: usize = 231;
 }
 
