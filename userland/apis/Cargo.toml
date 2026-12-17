@@ -1,0 +1,22 @@
+[package]
+name = "apis"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Silex multi-call userland: cat, ls, ps, poweroff, built on kurogane"
+
+[workspace]
+
+[[bin]]
+name = "apis"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+kurogane = { path = "../kurogane" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
