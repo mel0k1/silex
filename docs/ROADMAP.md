@@ -15,7 +15,7 @@
 
 - dashell: операторы && и ||, heredoc, встроенные test и [, задания jobs/fg/bg со стопом по ^Z — сделаны. Дальше: wait и мелкий POSIX-паритет по мере надобности.
 - apis: ln, chmod, date, sleep, sort, uniq, df, du, find, xargs и kill сделаны, каждый со smoke-строкой в CI.
-- kurogane: mmap и brk, munmap, poll и select, флаги у pipe2; попутно добавились link, symlink, readlink, chmod, statfs и kill.
+- kurogane: mmap и brk, munmap, poll и select, флаги у pipe2; попутно добавились link, symlink, readlink, chmod, statfs и kill. Теперь и сетевой слой: socket, bind, listen, accept, connect, send/recv с адресами, socketpair, shutdown, sockopt, sockaddr-структуры и inet_pton/ntop, прикрытые nettest-бинарем.
 - Готовность: новые функции прикрыты хост-тестами, сцены scripts/silex-boot.sh растут вместе с кодом.
 
 ## Веха 2. Сеть в юзерленде
