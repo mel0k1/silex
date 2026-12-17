@@ -10,6 +10,7 @@ use kurogane::fs;
 use kurogane::io::{self, Fd};
 use kurogane::process;
 use kurogane::signal::{self, SigAction};
+use kurogane::stat;
 use kurogane::termios;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -25,6 +26,9 @@ const ENV_MAX: usize = 32;
 const ENT_MAX: usize = 128;
 const HIST_MAX: usize = 32;
 const PEND_MAX: usize = 128;
+const BUILTINS: [&[u8]; 7] = [b"cd", b"pwd", b"echo", b"exit", b"env", b"export", b"version"];
+const CAND_MAX: usize = 48;
+const CAND_NAME_MAX: usize = 64;
 
 global_asm!(
     ".globl _start",
@@ -43,6 +47,10 @@ static RAW_ON: AtomicBool = AtomicBool::new(false);
 static TTY_SAVED: AtomicBool = AtomicBool::new(false);
 static mut SAVED_T: Option<termios::Termios> = None;
 static mut ED: Editor = Editor::new();
+static mut PATHS_BUF: [u8; 512] = [0; 512];
+static mut PATHS_OFF: [u32; 16] = [0; 16];
+static mut PATHS_LEN: [u16; 16] = [0; 16];
+static mut PATHS_N: usize = 0;
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
@@ -1046,6 +1054,53 @@ enum Feed {
     More,
 }
 
+struct Cands {
+    name: [[u8; CAND_NAME_MAX]; CAND_MAX],
+    nlen: [usize; CAND_MAX],
+    dir: [bool; CAND_MAX],
+    n: usize,
+}
+
+impl Cands {
+    const fn new() -> Cands {
+        Cands {
+            name: [[0; CAND_NAME_MAX]; CAND_MAX],
+            nlen: [0; CAND_MAX],
+            dir: [false; CAND_MAX],
+            n: 0,
+        }
+    }
+
+    fn push(&mut self, name: &[u8], is_dir: bool) {
+        if self.n >= CAND_MAX || name.is_empty() || name.len() >= CAND_NAME_MAX {
+            return;
+        }
+        self.name[self.n][..name.len()].copy_from_slice(name);
+        self.nlen[self.n] = name.len();
+        self.dir[self.n] = is_dir;
+        self.n += 1;
+    }
+
+    fn lcp(&self) -> usize {
+        if self.n == 0 {
+            return 0;
+        }
+        let mut l = self.nlen[0];
+        let mut i = 1;
+        while i < self.n && l > 0 {
+            let a = &self.name[0][..l];
+            let b = &self.name[i][..self.nlen[i]];
+            let mut j = 0;
+            while j < a.len() && j < b.len() && a[j] == b[j] {
+                j += 1;
+            }
+            l = j;
+            i += 1;
+        }
+        l
+    }
+}
+
 struct Editor {
     buf: [u8; LINE_MAX],
     len: usize,
@@ -1322,12 +1377,98 @@ impl Editor {
                 0x05 => self.end(),
                 0x15 => self.kill_line(),
                 0x17 => self.kill_word(),
-                b'\t' => {}
+                            b'\t' => self.complete(),
                 0x20..=0x7e => self.insert(c),
                 _ => {}
             }
         }
         Feed::More
+    }
+
+    fn delete_range(&mut self, from: usize, to: usize) {
+        self.buf.copy_within(to..self.len, from);
+        self.len -= to - from;
+        self.cur = from;
+    }
+
+    fn insert_bytes(&mut self, b: &[u8]) {
+        for &c in b {
+            self.insert(c);
+        }
+    }
+
+    fn complete(&mut self) {
+        if self.cur != self.len {
+            return;
+        }
+        let mut ws = self.cur;
+        while ws > 0 && self.buf[ws - 1] != b' ' {
+            ws -= 1;
+        }
+        let mut word = [0u8; 160];
+        let wl = self.cur - ws;
+        if wl == 0 || wl >= word.len() {
+            return;
+        }
+        word[..wl].copy_from_slice(&self.buf[ws..self.cur]);
+        let mut cands = Cands::new();
+        if ws == 0 {
+            for b in BUILTINS {
+                if b.starts_with(&word[..wl]) {
+                    cands.push(b, false);
+                }
+            }
+            unsafe { add_path_cands(&word[..wl], &mut cands) };
+        } else {
+            let slash = word[..wl].iter().rposition(|&c| c == b'/');
+            match slash {
+                None => unsafe { add_dir_cands(b".\0", &word[..wl], &mut cands) },
+                Some(i) => {
+                    if i + 2 >= word.len() {
+                        return;
+                    }
+                    let mut dp = [0u8; 192];
+                    dp[..i + 1].copy_from_slice(&word[..i + 1]);
+                    dp[i + 1] = 0;
+                    unsafe { add_dir_cands(&dp[..i + 2], &word[i + 1..wl], &mut cands) };
+                }
+            }
+        }
+        if cands.n == 0 {
+            return;
+        }
+        if cands.n == 1 {
+            let mut rep = [0u8; CAND_NAME_MAX + 1];
+            let cl = cands.nlen[0];
+            rep[..cl].copy_from_slice(&cands.name[0][..cl]);
+            rep[cl] = if cands.dir[0] { b'/' } else { b' ' };
+            self.delete_range(ws, self.cur);
+            self.draw();
+            self.insert_bytes(&rep[..cl + 1]);
+            return;
+        }
+        let l = cands.lcp();
+        if l > wl {
+            let mut rep = [0u8; CAND_NAME_MAX];
+            rep[..l].copy_from_slice(&cands.name[0][..l]);
+            self.delete_range(ws, self.cur);
+            self.draw();
+            self.insert_bytes(&rep[..l]);
+            return;
+        }
+        out(b"\r\n");
+        let mut i = 0;
+        while i < cands.n {
+            let cl = cands.nlen[i];
+            out(&cands.name[i][..cl]);
+            if cands.dir[i] {
+                out(b"/");
+            }
+            out(b"  ");
+            i += 1;
+        }
+        out(b"\n");
+        self.draw();
     }
 
     fn read_line_interactive(&mut self) -> Option<usize> {
@@ -1440,9 +1581,113 @@ fn shell_exit(code: i32) -> ! {
     process::exit(code)
 }
 
+fn strip0(p: &[u8]) -> &[u8] {
+    if p.ends_with(&[0u8]) {
+        &p[..p.len() - 1]
+    } else {
+        p
+    }
+}
+
+fn init_paths(env: &Env) {
+    let p = match env.getenv(b"PATH") {
+        Some(v) => v,
+        None => b"/bin",
+    };
+    unsafe {
+        let mut off = 0usize;
+        let mut n = 0usize;
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i <= p.len() {
+            if i == p.len() || p[i] == b':' {
+                let l = i - start;
+                if i > start && l < 64 && off + l + 1 <= 512 && n < 16 {
+                    core::ptr::copy_nonoverlapping(
+                        p.as_ptr().add(start),
+                        (addr_of!(PATHS_BUF) as *mut u8).add(off),
+                        l,
+                    );
+                    (addr_of!(PATHS_BUF) as *mut u8).add(off + l).write(0);
+                    (addr_of!(PATHS_OFF) as *mut u32).add(n).write(off as u32);
+                    (addr_of!(PATHS_LEN) as *mut u16).add(n).write((l + 1) as u16);
+                    off += l + 1;
+                    n += 1;
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        if n == 0 {
+            core::ptr::copy_nonoverlapping(b"/bin\0".as_ptr(), addr_of!(PATHS_BUF) as *mut u8, 5);
+            (addr_of!(PATHS_OFF) as *mut u32).write(0);
+            (addr_of!(PATHS_LEN) as *mut u16).write(5);
+            n = 1;
+        }
+        addr_of_mut!(PATHS_N).write(n);
+    }
+}
+
+unsafe fn add_dir_cands(dir: &[u8], prefix: &[u8], cands: &mut Cands) {
+    let mut dbuf = [0u8; 4096];
+    let fd = match io::open(dir, io::O_RDONLY, 0) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let base = strip0(dir);
+    loop {
+        match io::getdents64(fd, &mut dbuf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for d in io::Dirents::new(&dbuf[..n]) {
+                    let nm = d.name;
+                    if nm.is_empty() || !nm.starts_with(prefix) {
+                        continue;
+                    }
+                    let mut full = [0u8; 192];
+                    let mut fl = 0;
+                    if fl + base.len() < full.len() {
+                        full[fl..fl + base.len()].copy_from_slice(base);
+                        fl += base.len();
+                    }
+                    if fl < full.len() && !base.ends_with(b"/") {
+                        full[fl] = b'/';
+                        fl += 1;
+                    }
+                    if fl + nm.len() + 1 < full.len() {
+                        full[fl..fl + nm.len()].copy_from_slice(nm);
+                        fl += nm.len();
+                        full[fl] = 0;
+                        fl += 1;
+                    } else {
+                        continue;
+                    }
+                    let is_dir = stat::stat(&full[..fl]).map(|s| s.is_dir()).unwrap_or(false);
+                    cands.push(nm, is_dir);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = io::close(fd);
+}
+
+unsafe fn add_path_cands(prefix: &[u8], cands: &mut Cands) {
+    let n = unsafe { addr_of!(PATHS_N).read() };
+    let mut i = 0;
+    while i < n {
+        let off = unsafe { (addr_of!(PATHS_OFF) as *const u32).add(i).read() as usize };
+        let len = unsafe { (addr_of!(PATHS_LEN) as *const u16).add(i).read() as usize };
+        let d = unsafe { core::slice::from_raw_parts((addr_of!(PATHS_BUF) as *const u8).add(off), len) };
+        unsafe { add_dir_cands(d, prefix, cands) };
+        i += 1;
+    }
+}
+
 fn rust_main() -> ! {
     let args = unsafe { Args::from_sp(INIT_RSP.load(Ordering::Relaxed)) };
     let mut env = Env::new(&args);
+    init_paths(&env);
     let ign = SigAction::ign();
     unsafe { signal::sigaction(signal::SIGINT, &ign, None) }.ok();
     unsafe { signal::sigaction(signal::SIGQUIT, &ign, None) }.ok();

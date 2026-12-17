@@ -54,11 +54,15 @@ jobs:
           workspaces: |
             userland/aetheris -> target
             userland/dashell -> target
+            userland/apis -> target
       - name: build userland
         working-directory: userland/aetheris
         run: cargo build --release
       - name: build dashell
         working-directory: userland/dashell
+        run: cargo build --release
+      - name: build apis
+        working-directory: userland/apis
         run: cargo build --release
       - name: userland smoke
         working-directory: userland/aetheris
@@ -66,6 +70,23 @@ jobs:
       - name: userland init test
         working-directory: userland/aetheris
         run: ./target/x86_64-unknown-none/release/aetheris --init-test
+      - name: apis smoke
+        working-directory: userland/apis
+        run: |
+          D=./target/x86_64-unknown-none/release/apis
+          $D version | grep -q '^apis 0.1.0'
+          echo APUSTEST > /tmp/apis-f
+          $D cat /tmp/apis-f | grep -q 'APUSTEST'
+          $D ls /tmp | grep -q 'apis-f'
+          $D ls -l /tmp/apis-f | grep -q 'apis-f'
+          mkdir -p /tmp/apisbin
+          ln -sf "$(readlink -f "$D")" /tmp/apisbin/ls
+          ln -sf "$(readlink -f "$D")" /tmp/apisbin/cat
+          /tmp/apisbin/ls /tmp | grep -q 'apis-f'
+          /tmp/apisbin/cat /tmp/apis-f | grep -q 'APUSTEST'
+          $D ps | grep -qE '^ *PID +PPID +S +COMMAND'
+          $D ps | grep -qE '^ *[0-9]+ +[0-9]+ +[A-Z] +[^ ]+'
+          ! $D cat /nonexistent-apis 2>/dev/null
       - name: dashell smoke
         working-directory: userland/dashell
         run: |
@@ -86,6 +107,12 @@ jobs:
           ( sleep 1; printf 'echo AB\001\033[C\033[C\033[C\033[C\033[CX\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q '^XAB'
           ( sleep 1; printf 'echo hello\025echo bye\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q '^bye'
           ( sleep 1; printf '\003'; sleep 1; printf 'echo after\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q '^after'
+          mkdir -p /tmp/compl-ci
+          echo COMPL_OK > /tmp/compl-ci/zzunique
+          mkdir -p /tmp/compl-ci/zsub
+          echo SUBOK > /tmp/compl-ci/zsub/mk
+          ( sleep 1; printf 'cd /tmp/compl-ci\rver\t\rcat zzu\t\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q 'COMPL_OK'
+          ( sleep 1; printf 'cd /tmp/compl-ci\rcd zs\t\rcat mk\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q 'SUBOK'
 
   boot-smoke:
     runs-on: ubuntu-latest
@@ -102,6 +129,7 @@ jobs:
             . -> target
             userland/aetheris -> target
             userland/dashell -> target
+            userland/apis -> target
       - name: install deps
         run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 cpio busybox-static
       - name: boot smoke
