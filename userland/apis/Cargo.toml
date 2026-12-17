@@ -3,7 +3,7 @@ name = "apis"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Silex multi-call userland: cat, ls, ps, poweroff, built on kurogane"
+description = "Silex multi-call userland: cat, echo, env, ls, ps, poweroff, built on kurogane"
 
 [workspace]
 
