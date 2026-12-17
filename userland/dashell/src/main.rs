@@ -26,7 +26,7 @@ const ENV_MAX: usize = 256;
 const ENT_MAX: usize = 512;
 const HIST_MAX: usize = 32;
 const PEND_MAX: usize = 128;
-const BUILTINS: [&[u8]; 12] = [
+const BUILTINS: [&[u8]; 13] = [
     b"cd",
     b"pwd",
     b"echo",
@@ -39,6 +39,7 @@ const BUILTINS: [&[u8]; 12] = [
     b"jobs",
     b"fg",
     b"bg",
+    b"wait",
 ];
 const WNOHANG: i32 = 1;
 const WUNTRACED: i32 = 2;
@@ -612,6 +613,7 @@ fn is_builtin(name: &[u8]) -> bool {
         || eq(name, b"jobs")
         || eq(name, b"fg")
         || eq(name, b"bg")
+        || eq(name, b"wait")
 }
 
 fn num_parse(b: &[u8]) -> Option<i32> {
@@ -726,6 +728,8 @@ fn builtin_run(name: &[u8], words: &[&[u8]], env: &mut Env) -> i32 {
         job_fg(words)
     } else if eq(name, b"bg") {
         job_bg(words)
+    } else if eq(name, b"wait") {
+        builtin_wait(words)
     } else {
         0
     }
@@ -1095,6 +1099,75 @@ fn job_bg(words: &[&[u8]]) -> i32 {
     }
     out(b"\n");
     0
+}
+
+fn wait_all() -> i32 {
+    let mut code = 0;
+    let mut i = 0;
+    while i < JOB_MAX {
+        let j = job_read(i);
+        if j.state == 0 {
+            i += 1;
+            continue;
+        }
+        loop {
+            match process::wait4(j.pid, WUNTRACED | WCONTINUED) {
+                Ok((_, st)) => {
+                    if st == 0xffff {
+                        job_set_state(i, JS_RUN);
+                        continue;
+                    }
+                    if st & 0xff == 0x7f {
+                        job_set_state(i, JS_STOP);
+                        out(b"[");
+                        let j2 = job_read(i);
+                        write_num(j2.jid as u64);
+                        out(b"]  Stopped  ");
+                        out(job_cmd_slice(i));
+                        out(b"\n");
+                        break;
+                    }
+                    code = status_code(st);
+                    job_free(i);
+                    break;
+                }
+                Err(e) => {
+                    if e.0 == 4 {
+                        continue;
+                    }
+                    job_free(i);
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    code
+}
+
+fn builtin_wait(words: &[&[u8]]) -> i32 {
+    jobs_poll();
+    if words.len() < 2 {
+        return wait_all();
+    }
+    let w = words[1];
+    let idx = if w.first() == Some(&b'%') {
+        num_parse(&w[1..]).and_then(job_by_jid)
+    } else if let Some(n) = num_parse(w) {
+        (0..JOB_MAX)
+            .find(|&i| {
+                let j = job_read(i);
+                j.state != 0 && j.pid == n as i32
+            })
+            .or_else(|| job_by_jid(n))
+    } else {
+        None
+    };
+    let Some(i) = idx else {
+        out(b"dashell: wait: no such job\n");
+        return 127;
+    };
+    job_wait(i)
 }
 
 fn words_of<'a>(t: &'a Toks, st: &Stage, tb: &'a [u8]) -> [&'a [u8]; WORDS_MAX] {

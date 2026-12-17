@@ -9,7 +9,9 @@ use kurogane::env::Args;
 use kurogane::errno::Errno;
 use kurogane::fs;
 use kurogane::io::{self};
+use kurogane::net::{self, SockaddrIn};
 use kurogane::process;
+use kurogane::signal::{self, SigAction};
 use kurogane::stat::{self, Stat};
 use kurogane::time;
 
@@ -480,6 +482,246 @@ fn parse_num(s: &[u8]) -> i64 {
         v = v * 10 + (c - b'0') as i64;
     }
     v
+}
+
+fn pidof_cmd(args: &Args, first: usize) -> i32 {
+    let mut names: [&'static [u8]; 16] = [&[]; 16];
+    let mut n_names = 0usize;
+    let mut k = first;
+    while k < args.argc() && n_names < names.len() {
+        if let Some(a) = unsafe { args.arg(k) } {
+            names[n_names] = a;
+            n_names += 1;
+        }
+        k += 1;
+    }
+    if n_names == 0 {
+        err_out(b"apis: pidof: missing name\n");
+        return 2;
+    }
+    let mut dbuf = [0u8; 8192];
+    let fd = match io::open(b"/proc\0", io::O_RDONLY, 0) {
+        Ok(f) => f,
+        Err(e) => {
+            err_msg(b"pidof", b"/proc\0", e);
+            return 1;
+        }
+    };
+    let mut found = 0usize;
+    loop {
+        match io::getdents64(fd, &mut dbuf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for d in io::Dirents::new(&dbuf[..n]) {
+                    let nm = d.name;
+                    if nm.is_empty() || !nm[0].is_ascii_digit() {
+                        continue;
+                    }
+                    let mut path = [0u8; 64];
+                    let mut tmp = [0u8; 20];
+                    let pid = parse_num(nm);
+                    let ds = dec(pid as u64, &mut tmp);
+                    let mut pl = 6;
+                    path[..6].copy_from_slice(b"/proc/");
+                    path[pl..pl + ds.len()].copy_from_slice(ds);
+                    pl += ds.len();
+                    path[pl..pl + 5].copy_from_slice(b"/stat");
+                    pl += 5;
+                    let mut sbuf = [0u8; 1024];
+                    if let Ok(len) = read_file(&path[..pl], &mut sbuf) {
+                        let s = &sbuf[..len];
+                        let l = s.iter().position(|&c| c == b'(');
+                        let r = s.iter().rposition(|&c| c == b')');
+                        if let (Some(l), Some(r)) = (l, r) {
+                            let comm = &s[l + 1..r];
+                            let mut hit = false;
+                            for name in &names[..n_names] {
+                                if comm == *name {
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                            if hit {
+                                if found > 0 {
+                                    out(&[b' ']);
+                                }
+                                out(ds);
+                                found += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) if e.0 == 4 => continue,
+            Err(e) => {
+                err_msg(b"pidof", b"/proc\0", e);
+                let _ = io::close(fd);
+                return 1;
+            }
+        }
+    }
+    let _ = io::close(fd);
+    if found > 0 {
+        out(b"\n");
+        0
+    } else {
+        1
+    }
+}
+
+fn nc_send_all(fd: io::Fd, mut buf: &[u8]) -> bool {
+    while !buf.is_empty() {
+        match net::send(fd, buf, 0) {
+            Ok(0) => return false,
+            Ok(n) => buf = &buf[n..],
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn nc_rx(c: io::Fd) -> ! {
+    let mut buf = [0u8; 4096];
+    loop {
+        match net::recv(c, &mut buf, 0) {
+            Ok(0) => process::exit(0),
+            Ok(n) => {
+                if io::write(io::STDOUT, &buf[..n]).is_err() {
+                    process::exit(1);
+                }
+            }
+            Err(_) => process::exit(1),
+        }
+    }
+}
+
+fn nc_tx(c: io::Fd) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match io::read(io::STDIN, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !nc_send_all(c, &buf[..n]) {
+                    process::exit(1);
+                }
+            }
+            Err(e) if e.0 == 4 => continue,
+            Err(_) => process::exit(1),
+        }
+    }
+    let _ = net::shutdown(c, net::SHUT_WR);
+}
+
+fn nc_pump(c: io::Fd) -> i32 {
+    let ign = SigAction::ign();
+    unsafe { signal::sigaction(signal::SIGPIPE, &ign, None) }.ok();
+    match unsafe { process::fork() } {
+        Ok(0) => nc_rx(c),
+        Ok(p) => {
+            nc_tx(c);
+            loop {
+                match process::wait4(p as i32, 0) {
+                    Ok((_, st)) => {
+                        return if process::signaled(st) {
+                            1
+                        } else {
+                            process::exit_code(st) & 0xff
+                        };
+                    }
+                    Err(e) if e.0 == 4 => continue,
+                    Err(_) => return 0,
+                }
+            }
+        }
+        Err(e) => {
+            err_msg(b"netcat", b"fork\0", e);
+            1
+        }
+    }
+}
+
+fn netcat_cmd(args: &Args, first: usize) -> i32 {
+    let mut listen = false;
+    let mut toks: [&'static [u8]; 3] = [&[]; 3];
+    let mut n = 0usize;
+    let mut k = first;
+    while k < args.argc() {
+        if let Some(a) = unsafe { args.arg(k) } {
+            if eq(a, b"-l") {
+                listen = true;
+            } else if !a.is_empty() && a[0] != b'-' && n < toks.len() {
+                toks[n] = a;
+                n += 1;
+            }
+        }
+        k += 1;
+    }
+    let (host_tok, port_tok) = if listen {
+        if n == 0 {
+            err_out(b"apis: netcat: missing port\n");
+            return 2;
+        }
+        let empty: &[u8] = b"";
+        (empty, if n >= 2 { toks[1] } else { toks[0] })
+    } else {
+        if n < 2 {
+            err_out(b"apis: netcat: usage: netcat [-l] [host] port\n");
+            return 2;
+        }
+        (toks[0], toks[1])
+    };
+    let port = parse_num(port_tok);
+    if port <= 0 || port > 65535 {
+        err_out(b"apis: netcat: bad port\n");
+        return 2;
+    }
+    let addr = if listen {
+        0
+    } else {
+        match net::inet_pton4(host_tok) {
+            Some(a) => a,
+            None => {
+                err_out(b"apis: netcat: bad host\n");
+                return 2;
+            }
+        }
+    };
+    let s = match net::socket(net::AF_INET as u32, net::SOCK_STREAM, 0) {
+        Ok(f) => f,
+        Err(e) => {
+            err_msg(b"netcat", b"socket\0", e);
+            return 1;
+        }
+    };
+    let c = if listen {
+        let sa = SockaddrIn::new(net::htons(port as u16), addr);
+        if let Err(e) = net::bind(s, &sa as *const SockaddrIn as *const net::Sockaddr, net::Sockaddr::IN_LEN) {
+            err_msg(b"netcat", b"bind\0", e);
+            return 1;
+        }
+        if let Err(e) = net::listen(s, 8) {
+            err_msg(b"netcat", b"listen\0", e);
+            return 1;
+        }
+        match net::accept(s, core::ptr::null_mut(), core::ptr::null_mut()) {
+            Ok(f) => {
+                let _ = io::close(s);
+                f
+            }
+            Err(e) => {
+                err_msg(b"netcat", b"accept\0", e);
+                return 1;
+            }
+        }
+    } else {
+        let sa = SockaddrIn::new(net::htons(port as u16), addr);
+        if let Err(e) = net::connect(s, &sa as *const SockaddrIn as *const net::Sockaddr, net::Sockaddr::IN_LEN) {
+            err_msg(b"netcat", b"connect\0", e);
+            return 1;
+        }
+        s
+    };
+    nc_pump(c)
 }
 
 fn ps() -> i32 {
@@ -3164,6 +3406,10 @@ fn rust_main() -> i32 {
         mkdir_cmd(&args, first)
     } else if eq(name, b"mv") {
         mv(&args, first)
+    } else if eq(name, b"netcat") {
+        netcat_cmd(&args, first)
+    } else if eq(name, b"pidof") {
+        pidof_cmd(&args, first)
     } else if eq(name, b"ps") {
         ps()
     } else if eq(name, b"poweroff") {
