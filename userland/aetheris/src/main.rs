@@ -7,9 +7,12 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use kurogane::env::Args;
 use kurogane::fs;
 use kurogane::io::{self};
+use kurogane::net;
 use kurogane::process;
 use kurogane::signal::{self, SigAction};
 use kurogane::time::{self, Timespec};
+
+mod dns_cache;
 
 global_asm!(
     ".globl _start",
@@ -52,6 +55,9 @@ fn rust_main() -> ! {
     }
     if unsafe { args.has(b"--init-test") } {
         init_test();
+    }
+    if unsafe { args.has(b"dnscache-test") } {
+        dns_cache::run(dns_cache::TEST_PORT, upstream_arg(&args));
     }
     print_num(b"pid ", process::getpid() as u64, b"\n");
     if process::getpid() == 1 {
@@ -158,6 +164,7 @@ fn init_main() -> ! {
     ignore_boot_signals();
     power_signals();
     set_hostname();
+    start_dnscache();
     if cmdline_has(b"silex-pivot") {
         pivot_main();
     }
@@ -208,6 +215,61 @@ fn ignore_boot_signals() {
     unsafe { signal::sigaction(signal::SIGHUP, &ign, None) }.ok();
     unsafe { signal::sigaction(signal::SIGINT, &ign, None) }.ok();
     unsafe { signal::sigaction(signal::SIGTERM, &ign, None) }.ok();
+}
+
+/// Upstream argument of `dnscache-test UPSTREAM[:PORT]`, if any.
+fn upstream_arg(args: &Args) -> Option<(u32, u16)> {
+    let argc = args.argc();
+    let mut i = 1;
+    while i < argc {
+        if let Some(a) = unsafe { args.arg(i) } {
+            if a == b"dnscache-test" {
+                let v = unsafe { args.arg(i + 1) }?;
+                let colon = v.iter().position(|&c| c == b':');
+                let (host, port) = match colon {
+                    Some(p) => (&v[..p], {
+                        let mut pv: u16 = 0;
+                        for &c in &v[p + 1..] {
+                            if !c.is_ascii_digit() {
+                                break;
+                            }
+                            pv = pv.saturating_mul(10).saturating_add((c - b'0') as u16);
+                        }
+                        pv
+                    }),
+                    None => (&v[..], 53),
+                };
+                return net::inet_pton4(host).map(|ip| (ip, if port == 0 { 53 } else { port }));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Point resolvers at the in-init DNS cache and fork its loop. If /etc is
+/// not writable the cache is skipped and clients fall back to /proc/net/pnp.
+fn start_dnscache() {
+    match io::open(
+        b"/etc/resolv.conf\0",
+        io::O_WRONLY | io::O_CREAT | io::O_TRUNC,
+        0o644,
+    ) {
+        Ok(fd) => {
+            let ok = io::write(fd, b"nameserver 127.0.0.1\n").is_ok();
+            let _ = io::close(fd);
+            if !ok {
+                return;
+            }
+        }
+        Err(_) => return,
+    }
+    let _ = io::write(io::STDOUT, b"dnscache: resolv.conf ok\n");
+    match unsafe { process::fork() } {
+        Ok(0) => dns_cache::run(dns_cache::PORT, None),
+        Ok(_) => {}
+        Err(_) => {}
+    }
 }
 
 fn shell_loop() -> ! {
