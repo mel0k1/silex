@@ -48,7 +48,7 @@ impl Args {
     }
 
     pub unsafe fn env(&self, i: usize) -> Option<&'static [u8]> {
-        let mut slot = self.base + self.count * size_of::<usize>();
+        let mut slot = self.base + (self.count + 1) * size_of::<usize>();
         let mut n = 0usize;
         loop {
             let p = unsafe { *((slot) as *const *const u8) };
