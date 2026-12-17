@@ -48,3 +48,25 @@ pub fn chroot(path: &[u8]) -> Result<(), Errno> {
     let ret = unsafe { sys::syscall1(nr::CHROOT, path.as_ptr() as usize) };
     sys::cvt(ret).map(|_| ())
 }
+
+pub const AT_REMOVEDIR: usize = 0x200;
+
+pub fn rename(old: &[u8], new: &[u8]) -> Result<(), Errno> {
+    let ret = unsafe { sys::syscall2(nr::RENAME, old.as_ptr() as usize, new.as_ptr() as usize) };
+    sys::cvt(ret).map(|_| ())
+}
+
+pub fn unlink(path: &[u8]) -> Result<(), Errno> {
+    let ret = unsafe { sys::syscall1(nr::UNLINK, path.as_ptr() as usize) };
+    sys::cvt(ret).map(|_| ())
+}
+
+pub fn rmdir(path: &[u8]) -> Result<(), Errno> {
+    let ret = unsafe { sys::syscall2(nr::UNLINKAT, path.as_ptr() as usize, AT_REMOVEDIR) };
+    sys::cvt(ret).map(|_| ())
+}
+
+pub fn sync() -> Result<(), Errno> {
+    let ret = unsafe { sys::syscall0(nr::SYNC) };
+    sys::cvt(ret).map(|_| ())
+}

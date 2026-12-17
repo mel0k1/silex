@@ -98,6 +98,11 @@ pub fn lstat(path: &[u8]) -> Result<Stat, Errno> {
     statx_inner(nr::LSTAT, path, 0)
 }
 
+pub fn utimes_now(path: &[u8]) -> Result<(), Errno> {
+    let ret = unsafe { sys::syscall2(nr::UTIMES, path.as_ptr() as usize, 0) };
+    sys::cvt(ret).map(|_| ())
+}
+
 pub fn fstat(fd: crate::io::Fd) -> Result<Stat, Errno> {
     let mut st = Stat::zeroed();
     let ret = unsafe { sys::syscall2(nr::FSTAT, fd.0 as usize, &mut st as *mut Stat as usize) };
