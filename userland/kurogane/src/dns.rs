@@ -68,14 +68,21 @@ fn read_nameservers(path: &[u8], out: &mut [u32]) -> usize {
     scan_nameservers(&buf[..tot], out)
 }
 
-/// Up to `out.len()` nameserver addresses (host-order, `net::ipv4` form).
+/// Up to `out.len()` nameserver addresses (host-order, `net::ipv4` form):
+/// /etc/resolv.conf first (host resolver or the local dnscache), then
+/// /proc/net/pnp as fallback.
 pub fn nameserver4(out: &mut [u32]) -> usize {
-    let n = read_nameservers(b"/proc/net/pnp\0", out);
+    let n = read_nameservers(b"/etc/resolv.conf\0", out);
     if n < out.len() {
-        read_nameservers(b"/etc/resolv.conf\0", &mut out[n..]) + n
+        read_nameservers(b"/proc/net/pnp\0", &mut out[n..]) + n
     } else {
         n
     }
+}
+
+/// Nameservers from /proc/net/pnp only (DHCP-supplied upstreams).
+pub fn pnp_nameserver4(out: &mut [u32]) -> usize {
+    read_nameservers(b"/proc/net/pnp\0", out)
 }
 
 fn rdtsc16() -> u16 {
@@ -142,7 +149,8 @@ fn skip_name(buf: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
-fn parse_answer(buf: &[u8; 512], qlen: usize) -> Option<u32> {
+/// First A record: (address in `net::ipv4` form, TTL in seconds).
+pub fn parse_a(buf: &[u8; 512], qlen: usize) -> Option<(u32, u32)> {
     if qlen < 12 || buf[3] & 0x0F != 0 {
         return None;
     }
@@ -154,25 +162,33 @@ fn parse_answer(buf: &[u8; 512], qlen: usize) -> Option<u32> {
             return None;
         }
         let ty = u16::from_be_bytes([buf[i], buf[i + 1]]);
+        let ttl = u32::from_be_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]);
         let rdlen = u16::from_be_bytes([buf[i + 8], buf[i + 9]]) as usize;
         let rdata = i + 10;
         if ty == 1 && rdlen == 4 && rdata + 4 <= buf.len() {
-            return Some(net::ipv4(buf[rdata], buf[rdata + 1], buf[rdata + 2], buf[rdata + 3]));
+            let ip = net::ipv4(buf[rdata], buf[rdata + 1], buf[rdata + 2], buf[rdata + 3]);
+            return Some((ip, ttl));
         }
         i = rdata + rdlen;
     }
     None
 }
 
-/// A-record lookup against one nameserver (host-order `net::ipv4` form).
-pub fn query4(name: &[u8], ns: u32, port: u16) -> Option<u32> {
+/// A-record lookup against one nameserver (host-order `net::ipv4` form),
+/// also returning the record TTL.
+pub fn query4_ttl(name: &[u8], ns: u32, port: u16) -> Option<(u32, u32)> {
     let s = net::socket(net::AF_INET as u32, net::SOCK_DGRAM, 0).ok()?;
     let r = query4_on(s, name, ns, port);
     let _ = io::close(s);
     r
 }
 
-fn query4_on(s: crate::io::Fd, name: &[u8], ns: u32, port: u16) -> Option<u32> {
+/// A-record lookup against one nameserver (host-order `net::ipv4` form).
+pub fn query4(name: &[u8], ns: u32, port: u16) -> Option<u32> {
+    query4_ttl(name, ns, port).map(|(ip, _)| ip)
+}
+
+fn query4_on(s: crate::io::Fd, name: &[u8], ns: u32, port: u16) -> Option<(u32, u32)> {
     let sa = SockaddrIn::new(0, 0);
     let p = &sa as *const SockaddrIn as *const Sockaddr;
     net::bind(s, p, Sockaddr::IN_LEN).ok()?;
@@ -197,7 +213,7 @@ fn query4_on(s: crate::io::Fd, name: &[u8], ns: u32, port: u16) -> Option<u32> {
     if n > 512 {
         return None;
     }
-    parse_answer(&buf, qlen)
+    parse_a(&buf, qlen)
 }
 
 /// Resolve `name` to an IPv4 address: dotted quad first, then DNS
