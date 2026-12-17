@@ -1695,13 +1695,32 @@ fn rust_main() -> ! {
     unsafe { signal::sigaction(signal::SIGQUIT, &ign, None) }.ok();
     let mut line = [0u8; LINE_MAX];
     let mut tb = [0u8; TOKBUF_MAX];
-    if args.argc() >= 3 && unsafe { args.arg(1) } == Some(b"-c") {
-        let cmd = unsafe { args.arg(2) }.unwrap_or(b"");
-        run_line(cmd, &mut env, &mut tb);
+    let mut flag_i = false;
+    let mut i = 1usize;
+    while i < args.argc() {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if a == b"-c" {
+            let cmd = unsafe { args.arg(i + 1) }.unwrap_or(b"");
+            run_line(cmd, &mut env, &mut tb);
+            let code = LAST_STATUS.load(Ordering::Relaxed);
+            shell_exit(code & 0xff)
+        }
+        if a == b"-i" {
+            flag_i = true;
+            i += 1;
+            continue;
+        }
+        if a.first() == Some(&b'-') {
+            out(b"dashell: illegal option: ");
+            out(a);
+            out(b"\n");
+            shell_exit(2)
+        }
+        run_script(a, &mut env, &mut tb);
         let code = LAST_STATUS.load(Ordering::Relaxed);
-        process::exit(code & 0xff)
+        shell_exit(code & 0xff)
     }
-    let interactive = termios::isatty(io::Fd(0)) && termios::isatty(io::Fd(1));
+    let interactive = flag_i || (termios::isatty(io::Fd(0)) && termios::isatty(io::Fd(1)));
     if interactive {
         tty_setup();
     }
@@ -1714,16 +1733,70 @@ fn rust_main() -> ! {
             };
             run_line(&ed.buf[..n], &mut env, &mut tb);
         } else {
-            out(b"$ ");
             match read_line(&mut line) {
-                None => {
-                    out(b"\n");
-                    shell_exit(LAST_STATUS.load(Ordering::Relaxed) & 0xff)
-                }
+                None => shell_exit(LAST_STATUS.load(Ordering::Relaxed) & 0xff),
                 Some(n) => {
                     run_line(&line[..n], &mut env, &mut tb);
                 }
             }
         }
+    }
+}
+
+fn run_script(path: &[u8], env: &mut Env, tb: &mut [u8]) {
+    let mut cpath = [0u8; PATH_MAX];
+    let n = path.len().min(PATH_MAX - 1);
+    cpath[..n].copy_from_slice(&path[..n]);
+    let fd = match io::open(&cpath[..n + 1], io::O_RDONLY, 0) {
+        Ok(f) => f,
+        Err(e) => {
+            out(b"dashell: ");
+            out(path);
+            out(b": ");
+            out(e.name().as_bytes());
+            out(b"\n");
+            LAST_STATUS.store(127, Ordering::Relaxed);
+            return;
+        }
+    };
+    let mut chunk = [0u8; 512];
+    let mut pending = [0u8; LINE_MAX];
+    let mut plen = 0usize;
+    loop {
+        let got = match io::read(fd, &mut chunk) {
+            Ok(0) => break,
+            Ok(g) => g,
+            Err(e) => {
+                if e.0 == 4 {
+                    continue;
+                }
+                let _ = io::close(fd);
+                LAST_STATUS.store(1, Ordering::Relaxed);
+                return;
+            }
+        };
+        let mut i = 0usize;
+        while i < got {
+            let b = chunk[i];
+            i += 1;
+            if b == b'\n' {
+                run_line(&pending[..plen], env, tb);
+                plen = 0;
+                continue;
+            }
+            if b == b'\r' {
+                continue;
+            }
+            if plen >= pending.len() {
+                run_line(&pending[..plen], env, tb);
+                plen = 0;
+            }
+            pending[plen] = b;
+            plen += 1;
+        }
+    }
+    let _ = io::close(fd);
+    if plen > 0 {
+        run_line(&pending[..plen], env, tb);
     }
 }
