@@ -269,7 +269,7 @@ fn mcast_loopback() {
             let mut from2 = Sockaddr::zero();
             let mut fl2: u32 = Sockaddr::IN_LEN;
             match net::recvfrom(s, &mut buf2, net::MSG_DONTWAIT, &mut from2, &mut fl2) {
-                Ok(k) => out(b"KURO_NET_MC_MISS(pollbug: recv got data)\n"),
+                Ok(_) => out(b"KURO_NET_MC_MISS(pollbug: recv got data)\n"),
                 Err(e) if e.0 == 11 => mc_miss(s, b"tmo"),
                 Err(_) => mc_miss(s, b"tmo-err"),
             }
@@ -290,11 +290,20 @@ fn rust_main() -> ! {
     unsafe { signal::sigaction(signal::SIGPIPE, &ign, None) }.ok();
     let args = unsafe { Args::from_sp(INIT_RSP.load(Ordering::Relaxed)) };
     let mut dns_ns: Option<(u32, u16)> = None;
+    let mut auto_name = [0u8; 64];
+    let mut auto_len = 0usize;
     let argc = args.argc();
     let mut i = 1;
     while i < argc {
         if let Some(a) = unsafe { args.arg(i) } {
-            if a == b"dns" {
+            if a == b"dnsauto" {
+                if let Some(v) = unsafe { args.arg(i + 1) } {
+                    let l = v.len().min(64);
+                    auto_name[..l].copy_from_slice(&v[..l]);
+                    auto_len = l;
+                }
+                i += 1;
+            } else if a == b"dns" {
                 if let Some(v) = unsafe { args.arg(i + 1) } {
                     let colon = v.iter().position(|&c| c == b':');
                     let (host, port) = match colon {
@@ -322,6 +331,13 @@ fn rust_main() -> ! {
     if let Some((ns, port)) = dns_ns {
         dns_test(ns, port);
         out(b"KURO_NET_OK\n");
+        process::exit(0)
+    }
+    if auto_len > 0 {
+        match kurogane::dns::resolve4(&auto_name[..auto_len]) {
+            Some(_) => out(b"KURO_DNSAUTO_OK\n"),
+            None => ck(false),
+        }
         process::exit(0)
     }
     let basic = unsafe { args.has(b"basic") };
