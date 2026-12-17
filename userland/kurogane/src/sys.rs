@@ -36,6 +36,11 @@ pub mod nr {
     pub const MOUNT: usize = 165;
     pub const UMOUNT2: usize = 166;
     pub const GETDENTS64: usize = 217;
+    pub const RENAME: usize = 82;
+    pub const UNLINKAT: usize = 84;
+    pub const UNLINK: usize = 87;
+    pub const SYNC: usize = 162;
+    pub const UTIMES: usize = 235;
     pub const REBOOT: usize = 169;
     pub const SETHOSTNAME: usize = 170;
     pub const EXIT_GROUP: usize = 231;

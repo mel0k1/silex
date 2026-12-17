@@ -15,6 +15,8 @@ impl Errno {
             13 => "EACCES",
             14 => "EFAULT",
             16 => "EBUSY",
+            17 => "EEXIST",
+            18 => "EXDEV",
             20 => "ENOTDIR",
             21 => "EISDIR",
             22 => "EINVAL",
