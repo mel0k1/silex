@@ -93,8 +93,8 @@ grep -q 'SCRIPT_FROM_DISK_OK' "$LOG" || { echo "FAIL: apis inside dashell script
 grep -q 'ENOENT' "$LOG" || { echo "FAIL: apis rm left files behind" >&2; exit 1; }
 grep -q 'SCRIPT_AND_OK' "$LOG" || { echo "FAIL: dashell && from disk script" >&2; exit 1; }
 grep -q 'SCRIPT_HD_OK' "$LOG" || { echo "FAIL: dashell heredoc from disk script" >&2; exit 1; }
-grep -qE '^ +2$' "$LOG" || { echo "FAIL: heredoc pipe wc from disk script" >&2; exit 1; }
-grep -q '^/etc/smoke.sh$' "$LOG" || { echo "FAIL: apis find from disk" >&2; exit 1; }
-grep -q '^silex$' "$LOG" || { echo "FAIL: apis sort from disk" >&2; exit 1; }
+grep -qE '^ +2[[:space:]]*$' "$LOG" || { echo "FAIL: heredoc pipe wc from disk script" >&2; exit 1; }
+grep -qE '^/etc/smoke.sh[[:space:]]*$' "$LOG" || { echo "FAIL: apis find from disk" >&2; exit 1; }
+grep -qE '^silex[[:space:]]*$' "$LOG" || { echo "FAIL: apis sort from disk" >&2; exit 1; }
 grep -q 'SCRIPT_OR_OK' "$LOG" || { echo "FAIL: dashell || from disk script" >&2; exit 1; }
 echo "PASS: pivot_root into ext4 NVMe rootfs, dashell and apis served from disk, no busybox"
