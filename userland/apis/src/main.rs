@@ -2101,6 +2101,11 @@ fn uptime_cmd() -> i32 {
     0
 }
 
+const WDAYS: [&[u8]; 7] = [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"];
+const MONTHS: [&[u8]; 12] = [
+    b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
+];
+
 fn version() -> i32 {
     out(b"apis ");
     out(VERSION.as_bytes());
@@ -2108,8 +2113,998 @@ fn version() -> i32 {
     0
 }
 
+fn chmod_cmd(args: &Args, first: usize) -> i32 {
+    let argc = args.argc();
+    if first >= argc {
+        err_out(b"apis: chmod: missing mode\n");
+        return 1;
+    }
+    let a = unsafe { args.arg(first) }.unwrap_or(b"");
+    let Some(mode) = parse_oct(a) else {
+        err_out(b"apis: chmod: bad mode\n");
+        return 1;
+    };
+    let mut rc = 0;
+    let mut i = first + 1;
+    while i < argc {
+        let p = unsafe { args.arg(i) }.unwrap_or(b"");
+        if let Err(e) = fs::chmod(p, mode) {
+            err_msg(b"chmod", p, e);
+            rc = 1;
+        }
+        i += 1;
+    }
+    rc
+}
+
+fn parse_oct(s: &[u8]) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u32;
+    for &c in s {
+        if !(b'0'..=b'7').contains(&c) {
+            return None;
+        }
+        v = v * 8 + (c - b'0') as u32;
+    }
+    Some(v & 0o7777)
+}
+
+fn pad_num(v: i64, w: usize) {
+    let neg = v < 0;
+    let mut d = [0u8; 20];
+    let s = dec(v.unsigned_abs(), &mut d);
+    let mut pad = w.saturating_sub(s.len());
+    if neg {
+        pad = pad.saturating_sub(1);
+    }
+    while pad > 0 {
+        out(b"0");
+        pad -= 1;
+    }
+    if neg {
+        out(b"-");
+    }
+    out(s);
+}
+
+fn two(v: usize) {
+    pad_num(v as i64, 2);
+}
+
+fn civil(sec: i64) -> (i64, usize, usize, usize, usize, usize, usize) {
+    let days = sec.div_euclid(86400);
+    let rem = sec.rem_euclid(86400);
+    let hh = (rem / 3600) as usize;
+    let mm = ((rem % 3600) / 60) as usize;
+    let ss = (rem % 60) as usize;
+    let w = (days + 4).rem_euclid(7) as usize;
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as usize;
+    let mut y = yoe + era * 400;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as usize;
+    if m <= 2 {
+        y += 1;
+    }
+    (y, m, d, hh, mm, ss, w)
+}
+
+fn date_default(sec: i64) -> i32 {
+    let (y, mo, d, h, mi, s, w) = civil(sec);
+    out(WDAYS[w]);
+    out(b" ");
+    out(MONTHS[mo - 1]);
+    out(b" ");
+    two(d);
+    out(b" ");
+    two(h);
+    out(b":");
+    two(mi);
+    out(b":");
+    two(s);
+    out(b" UTC ");
+    pad_num(y, 4);
+    out(b"\n");
+    0
+}
+
+fn date_fmt(fmt: &[u8], sec: i64) -> i32 {
+    let (y, mo, d, h, mi, s, _) = civil(sec);
+    let mut i = 0usize;
+    while i < fmt.len() {
+        let c = fmt[i];
+        if c == b'%' && i + 1 < fmt.len() {
+            i += 1;
+            match fmt[i] {
+                b's' => write_pad(sec, 1),
+                b'Y' => pad_num(y, 4),
+                b'm' => two(mo),
+                b'd' => two(d),
+                b'H' => two(h),
+                b'M' => two(mi),
+                b'S' => two(s),
+                b'n' => out(b"\n"),
+                b'%' => out(b"%"),
+                _ => {
+                    out(b"%");
+                    out(&fmt[i..i + 1]);
+                }
+            }
+        } else {
+            out(&fmt[i..i + 1]);
+        }
+        i += 1;
+    }
+    out(b"\n");
+    0
+}
+
+fn date_cmd(args: &Args, first: usize) -> i32 {
+    let ts = match time::clock_gettime(0) {
+        Ok(t) => t,
+        Err(e) => {
+            err_msg(b"date", b"", e);
+            return 1;
+        }
+    };
+    if first < args.argc() {
+        let a = unsafe { args.arg(first) }.unwrap_or(b"");
+        if a[0] != b'+' {
+            err_out(b"apis: date: bad format\n");
+            return 1;
+        }
+        return date_fmt(&a[1..], ts.sec);
+    }
+    date_default(ts.sec)
+}
+
+fn parse_dur(a: &[u8]) -> Option<(i64, i64)> {
+    let mut i = 0usize;
+    let mut int_part: i64 = 0;
+    let mut seen = false;
+    while i < a.len() && a[i].is_ascii_digit() {
+        int_part = int_part.saturating_mul(10).saturating_add((a[i] - b'0') as i64);
+        seen = true;
+        i += 1;
+    }
+    let mut frac_ns: i64 = 0;
+    if i < a.len() && a[i] == b'.' {
+        i += 1;
+        let mut scale: i64 = 100_000_000;
+        let mut digits = 0usize;
+        while i < a.len() && a[i].is_ascii_digit() && digits < 9 {
+            frac_ns += ((a[i] - b'0') as i64) * scale;
+            scale /= 10;
+            digits += 1;
+            i += 1;
+        }
+        if digits == 0 {
+            return None;
+        }
+        seen = true;
+    }
+    if i != a.len() || !seen {
+        return None;
+    }
+    Some((int_part, frac_ns))
+}
+
+fn sleep_cmd(args: &Args, first: usize) -> i32 {
+    let argc = args.argc();
+    if first >= argc {
+        err_out(b"apis: sleep: missing duration\n");
+        return 1;
+    }
+    let mut sec: i64 = 0;
+    let mut nsec: i64 = 0;
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        match parse_dur(a) {
+            Some((s, ns)) => {
+                sec += s;
+                nsec += ns;
+            }
+            None => {
+                err_out(b"apis: sleep: bad duration\n");
+                return 1;
+            }
+        }
+        i += 1;
+    }
+    sec += nsec / 1_000_000_000;
+    nsec %= 1_000_000_000;
+    let ts = time::Timespec { sec, nsec };
+    loop {
+        match time::nanosleep(&ts) {
+            Ok(()) => return 0,
+            Err(e) if e.0 == 4 => continue,
+            Err(e) => {
+                err_msg(b"sleep", b"", e);
+                return 1;
+            }
+        }
+    }
+}
+
+fn read_all(fd: io::Fd, buf: &mut [u8]) -> usize {
+    let mut tot = 0usize;
+    while tot < buf.len() {
+        match io::read(fd, &mut buf[tot..]) {
+            Ok(0) => break,
+            Ok(k) => tot += k,
+            Err(e) if e.0 == 4 => continue,
+            Err(_) => break,
+        }
+    }
+    tot
+}
+
+fn lead_num(line: &[u8]) -> i64 {
+    let mut i = 0usize;
+    while i < line.len() && (line[i] == b' ' || line[i] == b'\t') {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < line.len() && (line[i] == b'-' || line[i] == b'+') {
+        neg = line[i] == b'-';
+        i += 1;
+    }
+    let mut v: i64 = 0;
+    while i < line.len() && line[i].is_ascii_digit() {
+        v = v.saturating_mul(10).saturating_add((line[i] - b'0') as i64);
+        i += 1;
+    }
+    if neg {
+        -v
+    } else {
+        v
+    }
+}
+
+fn push_lines(data: &[u8], numeric: bool) -> bool {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= data.len() {
+        if i == data.len() || data[i] == b'\n' {
+            if i > start || i < data.len() {
+                let mut line = &data[start..i];
+                if line.ends_with(&[b'\r']) {
+                    line = &line[..line.len() - 1];
+                }
+                let n1 = if numeric { lead_num(line) } else { 0 };
+                if !unsafe { arena_push(line, n1, 0) } {
+                    return false;
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn collect_lines(args: &Args, first: usize, numeric: bool) -> bool {
+    let argc = args.argc();
+    let mut any = false;
+    let mut ok = true;
+    let buf = unsafe { core::slice::from_raw_parts_mut(addr_of!(TAILBUF) as *mut u8, TAIL_CAP) };
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if a.len() > 1 && a[0] == b'-' && a[1..].iter().all(|&c| matches!(c, b'n' | b'r' | b'u' | b'c' | b'd')) {
+            i += 1;
+            continue;
+        }
+        any = true;
+        let n = if is_dash(a) {
+            read_all(io::STDIN, buf)
+        } else {
+            match io::open(a, io::O_RDONLY, 0) {
+                Ok(fd) => {
+                    let n = read_all(fd, buf);
+                    let _ = io::close(fd);
+                    n
+                }
+                Err(e) => {
+                    err_msg(b"sort", a, e);
+                    ok = false;
+                    0
+                }
+            }
+        };
+        if !push_lines(&buf[..n], numeric) {
+            err_out(b"apis: sort: input too large\n");
+            ok = false;
+        }
+        i += 1;
+    }
+    if !any {
+        let n = read_all(io::STDIN, buf);
+        if !push_lines(&buf[..n], numeric) {
+            err_out(b"apis: sort: input too large\n");
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn sort_cmd(args: &Args, first: usize) -> i32 {
+    let mut numeric = false;
+    let mut reverse = false;
+    let mut uniq = false;
+    let argc = args.argc();
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if a.len() > 1 && a[0] == b'-' && a[1..].iter().all(|&c| matches!(c, b'n' | b'r' | b'u')) {
+            for &c in &a[1..] {
+                match c {
+                    b'n' => numeric = true,
+                    b'r' => reverse = true,
+                    _ => uniq = true,
+                }
+            }
+        }
+        i += 1;
+    }
+    unsafe { arena_reset() };
+    if !collect_lines(args, first, numeric) {
+        return 1;
+    }
+    let n = unsafe { arena_count() };
+    if numeric {
+        sort_by_num1();
+    } else {
+        sort_by_name();
+    }
+    let mut emitted = 0usize;
+    let mut prev: Option<&'static [u8]> = None;
+    loop {
+        if emitted >= n {
+            break;
+        }
+        let idx = if reverse { n - 1 - emitted } else { emitted };
+        let line = unsafe { name_at(idx) };
+        let skip = uniq && prev == Some(line);
+        if !skip {
+            out(line);
+            out(b"\n");
+            prev = Some(line);
+        }
+        emitted += 1;
+    }
+    0
+}
+
+fn uniq_cmd(args: &Args, first: usize) -> i32 {
+    let mut cnt = false;
+    let mut dups = false;
+    let mut uniqs = false;
+    let argc = args.argc();
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if a.len() > 1 && a[0] == b'-' && a[1..].iter().all(|&c| matches!(c, b'c' | b'd' | b'u')) {
+            for &c in &a[1..] {
+                match c {
+                    b'c' => cnt = true,
+                    b'd' => dups = true,
+                    _ => uniqs = true,
+                }
+            }
+        }
+        i += 1;
+    }
+    unsafe { arena_reset() };
+    if !collect_lines(args, first, false) {
+        return 1;
+    }
+    let n = unsafe { arena_count() };
+    let mut i = 0usize;
+    while i < n {
+        let mut j = i + 1;
+        while j < n && unsafe { name_at(j) } == unsafe { name_at(i) } {
+            j += 1;
+        }
+        let c = (j - i) as i64;
+        let show = if dups {
+            c > 1
+        } else if uniqs {
+            c == 1
+        } else {
+            true
+        };
+        if show {
+            if cnt {
+                write_pad(c, 7);
+                out(b" ");
+            }
+            out(unsafe { name_at(i) });
+            out(b"\n");
+        }
+        i = j;
+    }
+    0
+}
+
+fn df_one(path: &[u8], rc: &mut i32) {
+    match fs::statfs(path) {
+        Ok(sf) => {
+            let bs = if sf.f_bsize > 0 { sf.f_bsize as i64 } else { 4096 };
+            let total = sf.f_blocks as i64 * bs / 1024;
+            let bfree = sf.f_bfree as i64 * bs / 1024;
+            let avail = sf.f_bavail as i64 * bs / 1024;
+            let used = total - bfree;
+            let denom = used + avail;
+            let pct = if denom > 0 {
+                (used * 100 + denom - 1) / denom
+            } else {
+                0
+            };
+            write_pad(sf.f_type, 9);
+            out(b" ");
+            write_pad(total, 11);
+            out(b" ");
+            write_pad(used, 10);
+            out(b" ");
+            write_pad(avail, 10);
+            out(b" ");
+            write_pad(pct, 3);
+            out(b"% ");
+            out(strip0(path));
+            out(b"\n");
+        }
+        Err(e) => {
+            err_msg(b"df", path, e);
+            *rc = 1;
+        }
+    }
+}
+
+fn df_cmd(args: &Args, first: usize) -> i32 {
+    out(b"Filesystem     1K-blocks      Used Available Use% Mounted on\n");
+    let mut rc = 0;
+    let argc = args.argc();
+    if first >= argc {
+        df_one(b".\0", &mut rc);
+        return rc;
+    }
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        df_one(a, &mut rc);
+        i += 1;
+    }
+    rc
+}
+
+const WALK_DEPTH_MAX: usize = 32;
+
+fn dir_entry_at(dir: &[u8], want: usize, name: &mut [u8]) -> Result<usize, Errno> {
+    let fd = io::open(dir, io::O_RDONLY, 0)?;
+    let mut dbuf = [0u8; 2048];
+    let mut seen = 0usize;
+    let mut found: Option<usize> = None;
+    let mut bad: Option<Errno> = None;
+    'outer: loop {
+        match io::getdents64(fd, &mut dbuf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for d in io::Dirents::new(&dbuf[..n]) {
+                    if eq(d.name, b".") || eq(d.name, b"..") {
+                        continue;
+                    }
+                    if seen == want {
+                        let l = d.name.len().min(name.len() - 1);
+                        name[..l].copy_from_slice(&d.name[..l]);
+                        name[l] = 0;
+                        found = Some(l);
+                        break 'outer;
+                    }
+                    seen += 1;
+                }
+            }
+            Err(e) if e.0 == 4 => continue,
+            Err(e) => {
+                bad = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = io::close(fd);
+    if let Some(e) = bad {
+        return Err(e);
+    }
+    match found {
+        Some(l) => Ok(l),
+        None => Ok(0),
+    }
+}
+
+fn du_print(total: i64, path: &[u8]) {
+    let k = (total * 512 + 1023) / 1024;
+    write_pad(k, 1);
+    out(b"\t");
+    out(strip0(path));
+    out(b"\n");
+}
+
+fn du_walk(path: &[u8], depth: usize, summary: bool, rc: &mut i32) -> i64 {
+    if depth > WALK_DEPTH_MAX {
+        return 0;
+    }
+    let st = match stat::lstat(path) {
+        Ok(s) => s,
+        Err(e) => {
+            err_msg(b"du", path, e);
+            *rc = 1;
+            return 0;
+        }
+    };
+    let own = st.blocks.max(0);
+    if !st.is_dir() {
+        if depth == 0 {
+            du_print(own, path);
+        }
+        return own;
+    }
+    let mut total = own;
+    let mut k = 0usize;
+    loop {
+        let mut name = [0u8; 256];
+        let nl = match dir_entry_at(path, k, &mut name) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => {
+                *rc = 1;
+                break;
+            }
+        };
+        let mut full = [0u8; 1024];
+        let fl = join2(path, &name[..nl], &mut full);
+        total += du_walk(&full[..fl + 1], depth + 1, summary, rc);
+        k += 1;
+    }
+    if !summary || depth == 0 {
+        du_print(total, path);
+    }
+    total
+}
+
+fn du_cmd(args: &Args, first: usize) -> i32 {
+    let mut summary = false;
+    let mut rc = 0;
+    let argc = args.argc();
+    let mut any = false;
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if eq(a, b"-s") {
+            summary = true;
+        } else {
+            any = true;
+            du_walk(a, 0, summary, &mut rc);
+        }
+        i += 1;
+    }
+    if !any {
+        du_walk(b".\0", 0, summary, &mut rc);
+    }
+    rc
+}
+
+fn glob_match(pat: &[u8], s: &[u8]) -> bool {
+    if pat.is_empty() {
+        return s.is_empty();
+    }
+    if pat[0] == b'*' {
+        let mut k = 0usize;
+        loop {
+            if glob_match(&pat[1..], &s[k..]) {
+                return true;
+            }
+            if k >= s.len() {
+                return false;
+            }
+            k += 1;
+        }
+    }
+    if s.is_empty() {
+        return false;
+    }
+    if pat[0] == b'?' || pat[0] == s[0] {
+        return glob_match(&pat[1..], &s[1..]);
+    }
+    false
+}
+
+fn find_walk(path: &[u8], pat: Option<&'static [u8]>, depth: usize, rc: &mut i32) {
+    if depth > WALK_DEPTH_MAX {
+        return;
+    }
+    let st = match stat::lstat(path) {
+        Ok(s) => s,
+        Err(e) => {
+            err_msg(b"find", path, e);
+            *rc = 1;
+            return;
+        }
+    };
+    let show = match pat {
+        None => true,
+        Some(p) => glob_match(p, basename(strip0(path))),
+    };
+    if show {
+        out(strip0(path));
+        out(b"\n");
+    }
+    if st.is_dir() {
+        let mut k = 0usize;
+        loop {
+            let mut name = [0u8; 256];
+            let nl = match dir_entry_at(path, k, &mut name) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => {
+                    *rc = 1;
+                    break;
+                }
+            };
+            let mut full = [0u8; 1024];
+            let fl = join2(path, &name[..nl], &mut full);
+            find_walk(&full[..fl + 1], pat, depth + 1, rc);
+            k += 1;
+        }
+    }
+}
+
+fn find_cmd(args: &Args, first: usize) -> i32 {
+    let mut pat: Option<&'static [u8]> = None;
+    let mut rc = 0;
+    let argc = args.argc();
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if eq(a, b"-name") {
+            i += 1;
+            if i >= argc {
+                err_out(b"apis: find: -name needs a pattern\n");
+                return 1;
+            }
+            pat = unsafe { args.arg(i) };
+        } else if a.len() > 1 && a[0] == b'-' {
+            err_out(b"apis: find: unsupported option\n");
+            return 1;
+        }
+        i += 1;
+    }
+    let mut any = false;
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if eq(a, b"-name") {
+            i += 2;
+            continue;
+        }
+        if a.len() > 1 && a[0] == b'-' {
+            i += 1;
+            continue;
+        }
+        any = true;
+        find_walk(a, pat, 0, &mut rc);
+        i += 1;
+    }
+    if !any {
+        find_walk(b".\0", pat, 0, &mut rc);
+    }
+    rc
+}
+
+fn sig_from(a: &[u8]) -> Option<i32> {
+    let s = strip0(a);
+    let body = &s[1..];
+    if !body.is_empty() && body.iter().all(|c| c.is_ascii_digit()) {
+        let mut v: i64 = 0;
+        for &c in body {
+            v = v * 10 + (c - b'0') as i64;
+            if v > 64 {
+                return None;
+            }
+        }
+        return Some(v as i32);
+    }
+    let up: [u8; 16] = {
+        let mut u = [0u8; 16];
+        let n = body.len().min(15);
+        u[..n].copy_from_slice(&body[..n]);
+        let mut j = 0;
+        while j < n {
+            u[j] = lower(u[j]);
+            j += 1;
+        }
+        u
+    };
+    let b = &up[..body.len().min(15)];
+    if b == b"hup" {
+        Some(1)
+    } else if b == b"int" {
+        Some(2)
+    } else if b == b"quit" {
+        Some(3)
+    } else if b == b"abrt" {
+        Some(6)
+    } else if b == b"kill" {
+        Some(9)
+    } else if b == b"usr1" {
+        Some(10)
+    } else if b == b"usr2" {
+        Some(12)
+    } else if b == b"term" {
+        Some(15)
+    } else if b == b"cont" {
+        Some(18)
+    } else if b == b"stop" {
+        Some(19)
+    } else {
+        None
+    }
+}
+
+fn parse_pid(a: &[u8]) -> Option<i32> {
+    let s = strip0(a);
+    if s.is_empty() || !s.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut v: i64 = 0;
+    for &c in s {
+        v = v * 10 + (c - b'0') as i64;
+        if v > 4_000_000 {
+            return None;
+        }
+    }
+    Some(v as i32)
+}
+
+fn kill_cmd(args: &Args, first: usize) -> i32 {
+    let mut sig = 15i32;
+    let mut targets = 0usize;
+    let mut rc = 0;
+    let argc = args.argc();
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if a.len() > 1 && a[0] == b'-' {
+            match sig_from(a) {
+                Some(s) => {
+                    sig = s;
+                    i += 1;
+                    continue;
+                }
+                None => {
+                    err_out(b"apis: kill: bad signal\n");
+                    return 1;
+                }
+            }
+        }
+        match parse_pid(a) {
+            Some(pid) => {
+                targets += 1;
+                if let Err(e) = process::kill(pid, sig) {
+                    err_msg(b"kill", a, e);
+                    rc = 1;
+                }
+            }
+            None => {
+                err_out(b"apis: kill: bad pid\n");
+                rc = 1;
+            }
+        }
+        i += 1;
+    }
+    if targets == 0 {
+        err_out(b"apis: kill: missing pid\n");
+        return 1;
+    }
+    rc
+}
+
+fn ln_cmd(args: &Args, first: usize) -> i32 {
+    let mut soft = false;
+    let mut force = false;
+    let argc = args.argc();
+    let mut tgt: Option<&'static [u8]> = None;
+    let mut dst: Option<&'static [u8]> = None;
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if a.len() > 1 && a[0] == b'-' && a[1..].iter().all(|&c| matches!(c, b's' | b'f')) {
+            for &c in &a[1..] {
+                match c {
+                    b's' => soft = true,
+                    _ => force = true,
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if tgt.is_none() {
+            tgt = Some(a);
+        } else if dst.is_none() {
+            dst = Some(a);
+        } else {
+            err_out(b"apis: ln: too many operands\n");
+            return 1;
+        }
+        i += 1;
+    }
+    let Some(t) = tgt else {
+        err_out(b"apis: ln: missing operand\n");
+        return 1;
+    };
+    let Some(d) = dst else {
+        err_out(b"apis: ln: missing destination\n");
+        return 1;
+    };
+    let mut buf = [0u8; 1024];
+    let lp: &[u8] = if stat::lstat(d).map(|s| s.is_dir()).unwrap_or(false) {
+        let l = join2(d, basename(strip0(t)), &mut buf);
+        &buf[..l + 1]
+    } else {
+        d
+    };
+    if force && stat::lstat(lp).is_ok() {
+        let _ = fs::unlink(lp);
+    }
+    let res = if soft {
+        fs::symlink(t, lp)
+    } else {
+        fs::link(t, lp)
+    };
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            err_msg(b"ln", lp, e);
+            1
+        }
+    }
+}
+
+fn exec_path(cmd: &[u8], argv: &[*const u8], envp: &[*const u8], path: &[u8], app: &[u8]) -> ! {
+    if cmd.contains(&b'/') {
+        match unsafe { process::execve(cmd, argv, envp) } {
+            Ok(()) => process::exit(0),
+            Err(e) => {
+                err_msg(app, cmd, e);
+                process::exit(if e.0 == 2 { 127 } else { 126 })
+            }
+        }
+    }
+    let mut pbuf = [0u8; 1024];
+    let mut dl = 0usize;
+    let mut k = 0usize;
+    loop {
+        let at_end = k == path.len();
+        if at_end || path[k] == b':' {
+            let dir = &path[dl..k];
+            dl = k + 1;
+            let total = dir.len() + 1 + cmd.len();
+            if total < pbuf.len() {
+                pbuf[..dir.len()].copy_from_slice(dir);
+                pbuf[dir.len()] = b'/';
+                pbuf[dir.len() + 1..total].copy_from_slice(cmd);
+                pbuf[total] = 0;
+                match unsafe { process::execve(&pbuf[..total], argv, envp) } {
+                    Ok(()) => process::exit(0),
+                    Err(e) => {
+                        if e.0 != 2 {
+                            err_msg(app, &pbuf[..total], e);
+                            process::exit(126);
+                        }
+                    }
+                }
+            }
+            if at_end {
+                break;
+            }
+        }
+        k += 1;
+    }
+    err_msg(app, cmd, Errno(2));
+    process::exit(127)
+}
+
+fn xargs_cmd(args: &Args, first: usize) -> i32 {
+    let argc = args.argc();
+    let cmd = if first < argc {
+        unsafe { args.arg(first) }.unwrap_or(b"echo")
+    } else {
+        b"echo"
+    };
+    let xbuf = unsafe { core::slice::from_raw_parts_mut(addr_of!(TAILBUF) as *mut u8, TAIL_CAP) };
+    let xlen = read_all(io::STDIN, xbuf);
+    let mut words: [*const u8; 512] = [core::ptr::null(); 512];
+    let mut wn = 0usize;
+    let mut i = 0usize;
+    while i < xlen && wn < words.len() {
+        while i < xlen && is_space(xbuf[i]) {
+            i += 1;
+        }
+        if i >= xlen {
+            break;
+        }
+        let start = i;
+        while i < xlen && !is_space(xbuf[i]) {
+            i += 1;
+        }
+        xbuf[i] = 0;
+        i += 1;
+        words[wn] = unsafe { (addr_of!(TAILBUF) as *const u8).add(start) };
+        wn += 1;
+    }
+    let mut argv: [*const u8; 576] = [core::ptr::null(); 576];
+    let mut ai = 0usize;
+    let mut j = first;
+    while j < argc && ai + 1 < argv.len() {
+        if let Some(a) = unsafe { args.arg(j) } {
+            argv[ai] = a.as_ptr();
+            ai += 1;
+        }
+        j += 1;
+    }
+    if first >= argc {
+        argv[ai] = b"echo\0".as_ptr();
+        ai += 1;
+    }
+    let mut k = 0usize;
+    while k < wn && ai + 1 < argv.len() {
+        argv[ai] = words[k];
+        ai += 1;
+        k += 1;
+    }
+    let mut envp: [*const u8; 256] = [core::ptr::null(); 256];
+    let mut ei = 0usize;
+    let mut en = 0usize;
+    loop {
+        if ei + 1 >= envp.len() {
+            break;
+        }
+        let e = match unsafe { args.env(en) } {
+            Some(e) => e,
+            None => break,
+        };
+        en += 1;
+        envp[ei] = e.as_ptr();
+        ei += 1;
+    }
+    let path = unsafe { args.getenv(b"PATH") }.unwrap_or(b"/bin");
+    match unsafe { process::fork() } {
+        Ok(0) => exec_path(cmd, &argv, &envp, path, b"xargs"),
+        Ok(pid) => match process::wait4(pid as i32, 0) {
+            Ok((_, status)) => {
+                if process::signaled(status) {
+                    128 + (status & 0x7f)
+                } else {
+                    process::exit_code(status)
+                }
+            }
+            Err(_) => 1,
+        },
+        Err(_) => {
+            err_out(b"apis: xargs: fork failed\n");
+            1
+        }
+    }
+}
+
 fn usage() -> i32 {
-    err_out(b"apis: cat, cp, echo, env, free, grep, head, ls, mkdir, mv, ps, poweroff, reboot, rm, sync, tail, touch, uptime, version, wc\n");
+    err_out(b"apis: cat, chmod, cp, date, df, du, echo, env, find, free, grep, head, kill, ln, ls, mkdir, mv, ps, poweroff, reboot, rm, sleep, sort, sync, tail, touch, uniq, uptime, version, wc, xargs\n");
     1
 }
 
@@ -2127,18 +3122,32 @@ fn rust_main() -> i32 {
     }
     let code = if eq(name, b"cat") {
         cat(&args, first)
+    } else if eq(name, b"chmod") {
+        chmod_cmd(&args, first)
     } else if eq(name, b"cp") {
         cp(&args, first)
+    } else if eq(name, b"date") {
+        date_cmd(&args, first)
+    } else if eq(name, b"df") {
+        df_cmd(&args, first)
+    } else if eq(name, b"du") {
+        du_cmd(&args, first)
     } else if eq(name, b"echo") {
         echo(&args, first)
     } else if eq(name, b"env") {
         env_cmd(&args, first)
+    } else if eq(name, b"find") {
+        find_cmd(&args, first)
     } else if eq(name, b"free") {
         free_cmd()
     } else if eq(name, b"grep") {
         grep(&args, first)
     } else if eq(name, b"head") {
         head(&args, first)
+    } else if eq(name, b"kill") {
+        kill_cmd(&args, first)
+    } else if eq(name, b"ln") {
+        ln_cmd(&args, first)
     } else if eq(name, b"ls") {
         ls(&args, first)
     } else if eq(name, b"mkdir") {
@@ -2153,16 +3162,24 @@ fn rust_main() -> i32 {
         do_reboot()
     } else if eq(name, b"rm") {
         rm(&args, first)
+    } else if eq(name, b"sleep") {
+        sleep_cmd(&args, first)
+    } else if eq(name, b"sort") {
+        sort_cmd(&args, first)
     } else if eq(name, b"sync") {
         sync_cmd()
     } else if eq(name, b"tail") {
         tail(&args, first)
     } else if eq(name, b"touch") {
         touch_cmd(&args, first)
+    } else if eq(name, b"uniq") {
+        uniq_cmd(&args, first)
     } else if eq(name, b"uptime") {
         uptime_cmd()
     } else if eq(name, b"wc") {
         wc(&args, first)
+    } else if eq(name, b"xargs") {
+        xargs_cmd(&args, first)
     } else if eq(name, b"version") {
         version()
     } else {
