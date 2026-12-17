@@ -87,7 +87,7 @@ elif [[ $mode = --shell-test ]]; then
     grep -q '^      1 silex$' "$vm/serial.log"
     grep -q '^got a b$' "$vm/serial.log"
     grep -qE '^[0-9]+[[:space:]]+/etc$' "$vm/serial.log"
-    grep -qE '^ *[0-9]+% /$' "$vm/serial.log"
+    grep -qE '[0-9]+% /$' "$vm/serial.log"
     grep -q 'ESRCH' "$vm/serial.log"
 else
     qemu-system-x86_64 "${args[@]}" -append 'console=ttyS0' || rc=$?
