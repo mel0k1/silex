@@ -1509,12 +1509,13 @@ impl Sock {
             Peer::V6Unreachable(_) => return Err(ENETUNREACH),
             Peer::Unspec => return Err(EAFNOSUPPORT),
         };
+        let a = if a.is_unspecified() { Ipv4Address::new(127, 0, 0, 1) } else { a };
         if !self.netns.is_init {
             if !a.is_loopback() || !self.netns.lo_up.load(Ordering::Acquire) {
                 return Err(ENETUNREACH);
             }
         }
-        
+
         if a.is_loopback() {
             if let Some(lis) = loop_listener_find_in(&self.netns, a, port) {
                 let local_port = {
