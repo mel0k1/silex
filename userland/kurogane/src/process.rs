@@ -11,6 +11,11 @@ pub fn getppid() -> u32 {
     ret as u32
 }
 
+pub fn reboot(cmd: u32) -> Result<(), Errno> {
+    let ret = unsafe { sys::syscall3(nr::REBOOT, 0xfee1dead, 672274793, cmd as usize) };
+    sys::cvt(ret).map(|_| ())
+}
+
 pub fn exit(code: i32) -> ! {
     unsafe { sys::syscall1(nr::EXIT_GROUP, code as usize) };
     loop {}
