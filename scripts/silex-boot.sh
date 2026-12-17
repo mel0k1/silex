@@ -62,7 +62,27 @@ if [[ $mode = --test ]]; then
     grep -q 'init ok' "$vm/serial.log"
     grep -q 'init exited with status 0x0' "$vm/serial.log"
 elif [[ $mode = --shell-test ]]; then
-    (sleep 30; printf 'version\necho SHELL_BOOT_OK\nver\t\napis version\napis echo BEE_WORKS\napis env PIGEON=xx apis env\nls /bin\ncat /proc/version\nps\napis wc /etc/hostname\napis head -n 1 /etc/hostname\napis grep -c silex /etc/hostname\napis mkdir d1\napis touch d1/f\napis cp d1/f d1/g\napis mv d1/g d1/h\napis ls d1\napis rm -r d1\napis ls d1\napis free\napis uptime\ntrue && echo GUEST_AND_OK\ncat << EOF\nGUEST_HD_OK\nEOF\napis date +%%s\napis sleep 0.1\napis ln -s /bin/cat gcat\napis chmod 755 gcat\napis find /bin -name cat\napis sort /etc/hostname\napis uniq -c /etc/hostname\napis echo a b | apis xargs echo got\napis df /\napis du /etc\napis kill -9 999999\nexit\n'; sleep 3; printf 'poweroff -f\n') | timeout -k 2 "${TIMEOUT:-150}" qemu-system-x86_64 "${args[@]}" \
+    (
+        sleep 30
+        printf 'version\necho SHELL_BOOT_OK\nver\t\napis version\napis echo BEE_WORKS\napis env PIGEON=xx apis env\nls /bin\ncat /proc/version\nps\napis wc /etc/hostname\napis head -n 1 /etc/hostname\napis grep -c silex /etc/hostname\napis mkdir d1\napis touch d1/f\napis cp d1/f d1/g\napis mv d1/g d1/h\napis ls d1\napis rm -r d1\napis ls d1\napis free\napis uptime\ntrue && echo GUEST_AND_OK\ncat << EOF\nGUEST_HD_OK\nEOF\napis date +%%s\napis sleep 0.1\napis ln -s /bin/cat gcat\napis chmod 755 gcat\napis find /bin -name cat\napis sort /etc/hostname\napis uniq -c /etc/hostname\napis echo a b | apis xargs echo got\napis df /\napis du /etc\napis kill -9 999999\n'
+        printf '[ -f /bin/sh ] && echo BRACKET_OK\n[ 1 -lt 3 ] && echo NUM_OK\ntest -d /tmp && echo TESTD_OK\n[ ! -f /nope-x ] && echo TESTNOT_OK\nsleep 2 & jobs\n'
+        sleep 1
+        printf 'fg\n'
+        sleep 3
+        printf 'sleep 7\n'
+        sleep 2
+        printf '\032'
+        sleep 1
+        printf 'jobs\n'
+        sleep 1
+        printf 'bg\n'
+        sleep 1
+        printf 'apis sleep 0.2\n'
+        sleep 9
+        printf 'jobs\nexit\n'
+        sleep 3
+        printf 'poweroff -f\n'
+    ) | timeout -k 2 "${TIMEOUT:-150}" qemu-system-x86_64 "${args[@]}" \
         -append 'console=ttyS0' > "$vm/serial.log" 2>&1 || rc=$?
     cat "$vm/serial.log"
     grep -q 'dashell 0.1.0' "$vm/serial.log"
@@ -89,6 +109,15 @@ elif [[ $mode = --shell-test ]]; then
     grep -qE '^[0-9]+[[:space:]]+/etc[[:space:]]*$' "$vm/serial.log"
     grep -qE '[0-9]+% /[[:space:]]*$' "$vm/serial.log"
     grep -q 'ESRCH' "$vm/serial.log"
+    grep -q '^BRACKET_OK' "$vm/serial.log"
+    grep -q '^NUM_OK' "$vm/serial.log"
+    grep -q '^TESTD_OK' "$vm/serial.log"
+    grep -q '^TESTNOT_OK' "$vm/serial.log"
+    grep -q 'Running  sleep 2 &' "$vm/serial.log"
+    grep -q '^sleep 2 &$' "$vm/serial.log"
+    grep -q 'Stopped  sleep 7' "$vm/serial.log"
+    grep -q '^sleep 7 &$' "$vm/serial.log"
+    grep -q 'Done  sleep 7' "$vm/serial.log"
 else
     qemu-system-x86_64 "${args[@]}" -append 'console=ttyS0' || rc=$?
 fi

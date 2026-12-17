@@ -166,6 +166,69 @@ jobs:
           $D -c $'wc -l << EOF\np\nq\nr\nEOF' | grep -q '^3$'
           $D -c $'cat <<"EOF"\nlit\nEOF' | grep -q '^lit$'
           $D -c $'cat << EOF\nEOF' | wc -c | grep -q '^0$'
+          $D -c '[ -f /bin/sh ] && echo tf-ok' | grep -q '^tf-ok$'
+          $D -c '[ -d /tmp ] && echo td-ok' | grep -q '^td-ok$'
+          $D -c '[ -x /bin/sh ] && echo tx-ok' | grep -q '^tx-ok$'
+          $D -c '[ -e /etc/passwd ] && echo te-ok' | grep -q '^te-ok$'
+          $D -c '[ -s /etc/passwd ] && echo ts-ok' | grep -q '^ts-ok$'
+          $D -c '[ ! -f /nope-x ] && echo tn-ok' | grep -q '^tn-ok$'
+          if $D -c '[ -f /nope-x ]'; then exit 1; fi
+          $D -c '[ "a" = "a" ] && echo b1-ok' | grep -q '^b1-ok$'
+          $D -c '[ "a" != "b" ] && echo b2-ok' | grep -q '^b2-ok$'
+          $D -c '[ "" = "" ] && echo b3-ok' | grep -q '^b3-ok$'
+          $D -c '[ 1 -lt 2 ] && echo b4-ok' | grep -q '^b4-ok$'
+          $D -c '[ 2 -ge 2 ] && echo b5-ok' | grep -q '^b5-ok$'
+          $D -c '[ 3 -eq 3 ] && echo b6-ok' | grep -q '^b6-ok$'
+          if $D -c '[ 1 -gt 2 ]'; then exit 1; fi
+          $D -c '[ -z "" ] && echo b7-ok' | grep -q '^b7-ok$'
+          $D -c '[ -n x ] && echo b8-ok' | grep -q '^b8-ok$'
+          $D -c '[ x ] && echo b9-ok' | grep -q '^b9-ok$'
+          if $D -c '[ "" ]'; then exit 1; fi
+          $D -c '[ "x" = "x" -o "y" = "z" ] && echo b10-ok' | grep -q '^b10-ok$'
+          $D -c '[ "a" = "a" -a "b" = "b" ] && echo b11-ok' | grep -q '^b11-ok$'
+          $D -c '[ ! -z x -a 1 -lt 2 ] && echo b12-ok' | grep -q '^b12-ok$'
+          $D -c 'test 1 -eq 1 && echo t1-ok' | grep -q '^t1-ok$'
+          $D -c 'test ! -d /nope-x && echo t2-ok' | grep -q '^t2-ok$'
+          if $D -c '[ 1 = 2' >/dev/null 2>&1; then exit 1; else test $? -eq 2; fi
+          if $D -c 'test x = x = x' >/dev/null 2>&1; then exit 1; else test $? -eq 2; fi
+          $D -c '[ -f /bin/sh ] && echo chain-ok' | grep -q '^chain-ok$'
+          $D -c 'sleep 5 & jobs' | grep -q 'Running  sleep 5 &'
+          $D -c 'sleep 5 &' | grep -qE '^\[1\] [0-9]+$'
+          $D -c $'sleep 0.05 &\nsleep 0.3\njobs' | grep -q 'Done  sleep 0.05 &'
+          $D -c 'sleep 0.3 & fg'
+          $D -c 'exit 3 & fg; echo rc=$?' | grep -q '^rc=3$'
+          $D -c 'exit 5 & fg %1; echo rc=$?' | grep -q '^rc=5$'
+          if $D -c 'fg 9' 2>/dev/null; then exit 1; else test $? -eq 1; fi
+          if $D -c 'bg' 2>/dev/null; then exit 1; else test $? -eq 1; fi
+          $D -c 'jobs' | wc -c | grep -q '^0$'
+          $D -c 'sleep 5 & bg'; test $? -eq 0
+          mkfifo /tmp/dshfifo
+          $D < /tmp/dshfifo > /tmp/dshout 2>&1 &
+          DP=$!
+          exec 3>/tmp/dshfifo
+          printf 'sleep 3 &\n' >&3
+          sleep 0.6
+          JP=$(grep -oE '\[1\] [0-9]+' /tmp/dshout | tail -1 | awk '{print $2}')
+          test -n "$JP"
+          kill -TSTP "$JP"
+          sleep 0.5
+          printf 'jobs\n' >&3
+          sleep 0.5
+          grep -q 'Stopped  sleep 3 &' /tmp/dshout
+          printf 'bg\n' >&3
+          sleep 0.5
+          grep -q '^sleep 3 &$' /tmp/dshout
+          printf 'jobs\n' >&3
+          sleep 0.5
+          grep -q 'Running  sleep 3 &' /tmp/dshout
+          printf 'fg\necho FG-RETURNED\n' >&3
+          sleep 4
+          grep -q '^FG-RETURNED' /tmp/dshout
+          printf 'jobs\nexit\n' >&3
+          sleep 0.5
+          exec 3>&-
+          ! grep -qE '\[1\].*(Running|Stopped)' <(tail -4 /tmp/dshout)
+          wait $DP
       - name: dashell interactive smoke
         working-directory: userland/dashell
         run: |
