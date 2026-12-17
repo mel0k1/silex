@@ -55,6 +55,7 @@ jobs:
             userland/aetheris -> target
             userland/dashell -> target
             userland/apis -> target
+            userland/kurogane -> target
       - name: build userland
         working-directory: userland/aetheris
         run: cargo build --release
@@ -63,6 +64,9 @@ jobs:
         run: cargo build --release
       - name: build apis
         working-directory: userland/apis
+        run: cargo build --release
+      - name: build kurogane
+        working-directory: userland/kurogane
         run: cargo build --release
       - name: userland smoke
         working-directory: userland/aetheris
@@ -229,6 +233,12 @@ jobs:
           exec 3>&-
           ! grep -qE '\[1\].*(Running|Stopped)' <(tail -4 /tmp/dshout)
           wait $DP
+      - name: kurogane net smoke
+        working-directory: userland/kurogane
+        run: |
+          N=./target/x86_64-unknown-none/release/nettest
+          $N | grep -q '^KURO_NET_OK$'
+          $N basic | grep -q '^KURO_NET_OK$'
       - name: dashell interactive smoke
         working-directory: userland/dashell
         run: |
