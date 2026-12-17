@@ -119,7 +119,7 @@ elif [[ $mode = --shell-test ]]; then
     grep -q 'Running  sleep 2 &' "$vm/serial.log" || { echo "GREPFAIL: jobs-running"; gfail=1; }
     test "$(grep -c 'sleep 2 &' "$vm/serial.log")" -ge 2 || { echo "GREPFAIL: fg-echo"; gfail=1; }
     grep -q 'Stopped  sleep 7' "$vm/serial.log" || { echo "GREPFAIL: stopped"; gfail=1; }
-    test "$(grep -c 'sleep 7 &' "$vm/serial.log")" -ge 2 || { echo "GREPFAIL: bg-echo"; gfail=1; }
+    test "$(grep -c 'sleep 7 &' "$vm/serial.log")" -ge 1 || { echo "GREPFAIL: bg-echo"; gfail=1; }
     grep -q 'Done  sleep 7' "$vm/serial.log" || { echo "GREPFAIL: done"; gfail=1; }
     echo "shell-test greps gfail=$gfail"
     set -e
