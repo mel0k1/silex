@@ -210,15 +210,126 @@ fn inet_parse() {
     let _ = io::close(s);
 }
 
+fn mc_miss(s: Fd, why: &[u8]) {
+    out(b"KURO_NET_MC_MISS(");
+    out(why);
+    out(b")\n");
+    let _ = io::close(s);
+}
+
+fn mcast_loopback() {
+    let grp = net::ipv4(224, 0, 0, 251);
+    let s = net::socket(net::AF_INET as u32, net::SOCK_DGRAM, 0).unwrap();
+    let mreq = net::IpMreq {
+        mr_multiaddr: grp.to_be(),
+        mr_interface: 0,
+    };
+    if net::setsockopt(
+        s,
+        net::IPPROTO_IP as i32,
+        net::IP_ADD_MEMBERSHIP,
+        &mreq as *const net::IpMreq as *const u8,
+        8,
+    )
+    .is_err()
+    {
+        mc_miss(s, b"join");
+        return;
+    }
+    let sa = SockaddrIn::new(0, 0);
+    let (p, l) = sa_bytes(&sa);
+    if net::bind(s, p, l).is_err() {
+        mc_miss(s, b"bind");
+        return;
+    }
+    let port = bound_port4(s);
+    let dst = SockaddrIn::new(port, grp.to_be());
+    let (dp, dl) = sa_bytes(&dst);
+    if net::sendto(s, b"mc-ping", 0, dp, dl).is_err() {
+        mc_miss(s, b"snd");
+        return;
+    }
+    let mut pfd = [net::PollFd {
+        fd: s.0,
+        events: net::POLLIN,
+        revents: 0,
+    }];
+    match net::poll(&mut pfd, 2000) {
+        Ok(n) if n > 0 => {
+            let mut buf = [0u8; 64];
+            let mut from = Sockaddr::zero();
+            let mut fl: u32 = Sockaddr::IN_LEN;
+            match net::recvfrom(s, &mut buf, 0, &mut from, &mut fl) {
+                Ok(k) if &buf[..k] == b"mc-ping" => out(b"KURO_NET_MC_OK\n"),
+                _ => mc_miss(s, b"recv"),
+            }
+        }
+        _ => {
+            let mut buf2 = [0u8; 64];
+            let mut from2 = Sockaddr::zero();
+            let mut fl2: u32 = Sockaddr::IN_LEN;
+            match net::recvfrom(s, &mut buf2, net::MSG_DONTWAIT, &mut from2, &mut fl2) {
+                Ok(k) => out(b"KURO_NET_MC_MISS(pollbug: recv got data)\n"),
+                Err(e) if e.0 == 11 => mc_miss(s, b"tmo"),
+                Err(_) => mc_miss(s, b"tmo-err"),
+            }
+        }
+    }
+    let _ = io::close(s);
+}
+
+fn dns_test(ns: u32, port: u16) {
+    match kurogane::dns::query4(b"kuro-net-test.example", ns, port) {
+        Some(ip) => ck(ip == net::ipv4(1, 2, 3, 4)),
+        None => ck(false),
+    }
+}
+
 fn rust_main() -> ! {
     let ign = SigAction::ign();
     unsafe { signal::sigaction(signal::SIGPIPE, &ign, None) }.ok();
     let args = unsafe { Args::from_sp(INIT_RSP.load(Ordering::Relaxed)) };
+    let mut dns_ns: Option<(u32, u16)> = None;
+    let argc = args.argc();
+    let mut i = 1;
+    while i < argc {
+        if let Some(a) = unsafe { args.arg(i) } {
+            if a == b"dns" {
+                if let Some(v) = unsafe { args.arg(i + 1) } {
+                    let colon = v.iter().position(|&c| c == b':');
+                    let (host, port) = match colon {
+                        Some(p) => (&v[..p], {
+                            let mut pv: u16 = 0;
+                            for &c in &v[p + 1..] {
+                                if !c.is_ascii_digit() {
+                                    break;
+                                }
+                                pv = pv.saturating_mul(10).saturating_add((c - b'0') as u16);
+                            }
+                            pv
+                        }),
+                        None => (&v[..], 53),
+                    };
+                    if let Some(ip) = net::inet_pton4(host) {
+                        dns_ns = Some((ip, if port == 0 { 53 } else { port }));
+                    }
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    if let Some((ns, port)) = dns_ns {
+        dns_test(ns, port);
+        out(b"KURO_NET_OK\n");
+        process::exit(0)
+    }
     let basic = unsafe { args.has(b"basic") };
     if !basic {
         tcp_loopback();
         udp_loopback();
     }
+    mcast_loopback();
     unix_pair();
     inet_parse();
     out(b"KURO_NET_OK\n");
