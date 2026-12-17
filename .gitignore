@@ -17,3 +17,6 @@ third_party/smoltcp/Cargo.lock
 /userland/kurogane/target
 /userland/aetheris/target
 /userland/dashell/target
+
+/userland/apis/target
+/userland/apis/apis
