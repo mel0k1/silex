@@ -119,6 +119,7 @@ elif [[ $mode = --shell-test ]]; then
     grep -qE '^1[[:space:]]*$' "$vm/serial.log" || { echo "GREPFAIL: pidof-init"; gfail=1; }
     grep -q '^PIDOF_RC=1' "$vm/serial.log" || { echo "GREPFAIL: pidof-rc"; gfail=1; }
     grep -q 'KURO_NET_OK' "$vm/serial.log" || { echo "GREPFAIL: nettest"; gfail=1; }
+    grep -q 'KURO_NET_MC_OK' "$vm/serial.log" || { echo "GREPFAIL: mcast"; gfail=1; }
     grep -q '^BRACKET_OK' "$vm/serial.log" || { echo "GREPFAIL: BRACKET"; gfail=1; }
     grep -q '^NUM_OK' "$vm/serial.log" || { echo "GREPFAIL: NUM"; gfail=1; }
     grep -q '^TESTD_OK' "$vm/serial.log" || { echo "GREPFAIL: TESTD"; gfail=1; }
