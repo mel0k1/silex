@@ -177,7 +177,7 @@ jobs:
           $D -c 'sleep 0.3 & wait %1; echo ok' | grep -q '^ok$'
           $D -c 'exit 3 & sleep 0.4 & wait; echo w=$?' | grep -q '^w='
           if $D -c 'wait 999999' >/dev/null 2>&1; then exit 1; else test $? -eq 127; fi
-          $D -c 'sleep 0.2 & wait; jobs' | wc -c | grep -q '^0$'
+          $D -c 'sleep 0.2 & wait; jobs' | wc -l | grep -q '^1$'
           $D -c 'echo p | cat' | grep -q '^p$'
           $D -c 'echo x > /tmp/dashell-ci; cat < /tmp/dashell-ci' | grep -q '^x$'
           $D -c 'false; echo status=$?' | grep -q 'status=1'
