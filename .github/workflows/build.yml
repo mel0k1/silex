@@ -142,6 +142,12 @@ jobs:
           if kill -0 "$KP" 2>/dev/null; then exit 1; fi
           if $D kill 999999 >/dev/null 2>&1; then exit 1; else test $? -eq 1; fi
           if $D kill -BAD 1 >/dev/null 2>&1; then exit 1; else test $? -eq 1; fi
+      - name: kurogane net smoke
+        working-directory: userland/kurogane
+        run: |
+          N=./target/x86_64-unknown-none/release/nettest
+          $N | grep -q '^KURO_NET_OK$'
+          $N basic | grep -q '^KURO_NET_OK$'
       - name: dashell smoke
         working-directory: userland/dashell
         run: |
@@ -214,11 +220,11 @@ jobs:
           sleep 0.6
           JP=$(grep -oE '\[1\] [0-9]+' /tmp/dshout | tail -1 | awk '{print $2}')
           test -n "$JP"
-          kill -TSTP "$JP"
+          kill -STOP "$JP"
           sleep 0.5
           printf 'jobs\n' >&3
           sleep 0.5
-          grep -q 'Stopped  sleep 3 &' /tmp/dshout || { echo FIFO-STOP-DUMP; cat /tmp/dshout; ps -o pid=,stat=,comm= -p "$JP" || true; exit 7; }
+          grep -q 'Stopped  sleep 3 &' /tmp/dshout || { echo FIFO-STOP-DUMP; cat /tmp/dshout; ps -o pid=,stat=,comm= -p "$JP" || true; grep -E 'SigIgn|SigCgt' /proc/$JP/status || true; exit 7; }
           printf 'bg\n' >&3
           sleep 0.5
           grep -q '^sleep 3 &$' /tmp/dshout
@@ -233,12 +239,6 @@ jobs:
           exec 3>&-
           ! grep -qE '\[1\].*(Running|Stopped)' <(tail -4 /tmp/dshout)
           wait $DP
-      - name: kurogane net smoke
-        working-directory: userland/kurogane
-        run: |
-          N=./target/x86_64-unknown-none/release/nettest
-          $N | grep -q '^KURO_NET_OK$'
-          $N basic | grep -q '^KURO_NET_OK$'
       - name: dashell interactive smoke
         working-directory: userland/dashell
         run: |
