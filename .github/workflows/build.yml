@@ -110,6 +110,25 @@ jobs:
           $D -c 'echo x > /tmp/dashell-ci; cat < /tmp/dashell-ci' | grep -q '^x$'
           $D -c 'false; echo status=$?' | grep -q 'status=1'
           $D -c 'export FOO=bar; echo v=$FOO' | grep -q 'v=bar'
+          $D -c 'true && echo and-ok' | grep -q '^and-ok$'
+          $D -c 'false || echo or-ok' | grep -q '^or-ok$'
+          ! $D -c 'false && echo nope' | grep -q nope
+          ! $D -c 'true || echo nope' | grep -q nope
+          $D -c 'false && echo nope || echo fallback' | grep -q '^fallback$'
+          $D -c 'true && echo first || echo second' | grep -q '^first$'
+          $D -c 'false && echo a' >/dev/null
+          test $? -eq 1
+          $D -c 'true || echo b' >/dev/null
+          test $? -eq 0
+          $D -c 'false && true; echo st=$?' | grep -q 'st=1'
+          $D -c $'cat << EOF\nheredoc line\nEOF' | grep -q '^heredoc line$'
+          $D -c $'cat << EOF | wc -l\none\ntwo\nthree\nEOF' | grep -q '^3$'
+          $D -c $'cat << END\nx\ny\nEND\ncat << END2\nz\nEND2' | grep -q '^z$'
+          $D -c $'cat << EOF\nbody\nEOF\necho after' | grep -q '^after$'
+          $D -c $'cat << EOF && echo hd-chain\nzz\nEOF' | grep -q '^hd-chain$'
+          $D -c $'wc -l << EOF\np\nq\nr\nEOF' | grep -q '^3$'
+          $D -c $'cat <<"EOF"\nlit\nEOF' | grep -q '^lit$'
+          $D -c $'cat << EOF\nEOF' | wc -c | grep -q '^0$'
       - name: dashell interactive smoke
         working-directory: userland/dashell
         run: |
@@ -121,6 +140,8 @@ jobs:
           ( sleep 1; printf 'echo AB\001\033[C\033[C\033[C\033[C\033[CX\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q '^XAB'
           ( sleep 1; printf 'echo hello\025echo bye\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q '^bye'
           ( sleep 1; printf '\003'; sleep 1; printf 'echo after\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q '^after'
+          ( sleep 1; printf 'true && echo int-and\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q '^int-and'
+          ( sleep 1; printf 'cat << EOF\r'; sleep 1; printf 'hd body\r'; sleep 1; printf 'EOF\r'; sleep 1; printf 'exit\r' ) | script -qec "$D" /dev/null | grep -q '^hd body'
           mkdir -p /tmp/compl-ci
           echo COMPL_OK > /tmp/compl-ci/zzunique
           mkdir -p /tmp/compl-ci/zsub
