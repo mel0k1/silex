@@ -666,6 +666,7 @@ fn exec_external(
             return 1;
         }
         pathbuf[..name.len()].copy_from_slice(name);
+        pathbuf[name.len()] = 0;
         match unsafe { process::execve(&pathbuf[..name.len()], &argv, &envp) } {
             Ok(()) => 0,
             Err(e) => {
@@ -694,6 +695,7 @@ fn exec_external(
                     pathbuf[..dir.len()].copy_from_slice(dir);
                     pathbuf[dir.len()] = b'/';
                     pathbuf[dir.len() + 1..total].copy_from_slice(name);
+                    pathbuf[total] = 0;
                     match unsafe { process::execve(&pathbuf[..total], &argv, &envp) } {
                         Ok(()) => return 0,
                         Err(e) => {
