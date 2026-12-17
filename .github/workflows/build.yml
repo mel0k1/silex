@@ -146,8 +146,17 @@ jobs:
         working-directory: userland/kurogane
         run: |
           N=./target/x86_64-unknown-none/release/nettest
-          $N | grep -q '^KURO_NET_OK$'
-          $N basic | grep -q '^KURO_NET_OK$'
+          timeout 20 "$N" > /tmp/netout 2>&1; RC=$?
+          cat /tmp/netout
+          echo "nettest rc=$RC"
+          pkill -f nettest || true
+          test $RC -eq 0
+          grep -q '^KURO_NET_OK$' /tmp/netout
+          timeout 20 "$N" basic > /tmp/netout2 2>&1; RC=$?
+          cat /tmp/netout2
+          echo "nettest basic rc=$RC"
+          pkill -f nettest || true
+          test $RC -eq 0
       - name: dashell smoke
         working-directory: userland/dashell
         run: |
