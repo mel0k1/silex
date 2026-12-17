@@ -119,13 +119,13 @@ jobs:
           printf 'a\na\nb\n' | $D uniq -c | grep -q '^      2 a$'
           printf 'a\na\nb\n' | $D uniq -d | grep -q '^a$'
           printf 'a\na\nb\n' | $D uniq -u | grep -q '^b$'
-          $D df /tmp | awk '$6 == "/tmp"' | grep -q '%'
+          $D df /tmp | awk '$6 == "/tmp"' | grep '%' >/dev/null
           mkdir -p /tmp/apis-du/a/b
           echo x > /tmp/apis-du/f
           echo y > /tmp/apis-du/a/b/g
-          $D du -s /tmp/apis-du | awk '{print $2}' | grep -q '/tmp/apis-du$'
-          $D du /tmp/apis-du | awk '{print $2}' | grep -q '/tmp/apis-du/a/b$'
-          $D find /tmp/apis-du | grep -q '/tmp/apis-du/a/b/g$'
+          $D du -s /tmp/apis-du | awk '{print $2}' | grep '/tmp/apis-du$' >/dev/null
+          $D du /tmp/apis-du | awk '{print $2}' | grep '/tmp/apis-du/a/b$' >/dev/null
+          $D find /tmp/apis-du | grep '/tmp/apis-du/a/b/g$' >/dev/null
           $D find /tmp/apis-du -name g | grep -q '/tmp/apis-du/a/b/g$'
           printf 'one two\n' | $D xargs echo | grep -q '^one two$'
           printf 'x\ny\n' | $D xargs | grep -q '^x y$'
@@ -133,10 +133,8 @@ jobs:
           $D kill $KP
           sleep 0.2
           if kill -0 "$KP" 2>/dev/null; then exit 1; fi
-          $D kill 999999 >/dev/null 2>&1
-          test $? -eq 1
-          $D kill -BAD 1 >/dev/null 2>&1
-          test $? -eq 1
+          if $D kill 999999 >/dev/null 2>&1; then exit 1; else test $? -eq 1; fi
+          if $D kill -BAD 1 >/dev/null 2>&1; then exit 1; else test $? -eq 1; fi
       - name: dashell smoke
         working-directory: userland/dashell
         run: |
@@ -153,8 +151,7 @@ jobs:
           ! $D -c 'true || echo nope' | grep -q nope
           $D -c 'false && echo nope || echo fallback' | grep -q '^fallback$'
           $D -c 'true && echo first || echo second' | grep -q '^first$'
-          $D -c 'false && echo a' >/dev/null
-          test $? -eq 1
+          if $D -c 'false && echo a' >/dev/null; then exit 1; else test $? -eq 1; fi
           $D -c 'true || echo b' >/dev/null
           test $? -eq 0
           $D -c 'false && true; echo st=$?' | grep -q 'st=1'
