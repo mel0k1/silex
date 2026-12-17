@@ -75,6 +75,11 @@ pub fn exit_code(status: i32) -> i32 {
     (status >> 8) & 0xff
 }
 
+pub fn kill(pid: i32, sig: i32) -> Result<(), Errno> {
+    let ret = unsafe { sys::syscall2(nr::KILL, pid as usize, sig as usize) };
+    sys::cvt(ret).map(|_| ())
+}
+
 pub fn signaled(status: i32) -> bool {
     status & 0x7f != 0
 }

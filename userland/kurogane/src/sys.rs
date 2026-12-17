@@ -39,6 +39,11 @@ pub mod nr {
     pub const RENAME: usize = 82;
     pub const UNLINKAT: usize = 84;
     pub const UNLINK: usize = 87;
+    pub const LINK: usize = 86;
+    pub const SYMLINK: usize = 88;
+    pub const READLINK: usize = 89;
+    pub const CHMOD: usize = 90;
+    pub const STATFS: usize = 137;
     pub const SYNC: usize = 162;
     pub const UTIMES: usize = 235;
     pub const REBOOT: usize = 169;

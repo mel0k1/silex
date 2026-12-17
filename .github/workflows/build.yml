@@ -100,6 +100,43 @@ jobs:
           ln -sf "$(readlink -f "$D")" /tmp/apisbin/env
           /tmp/apisbin/env BEE=worker /tmp/apisbin/env | grep -q '^BEE=worker$'
           ! $D cat /nonexistent-apis 2>/dev/null
+          $D ln -s /tmp/apis-f /tmp/apis-sl
+          $D cat /tmp/apis-sl | grep -q APUSTEST
+          $D ln /tmp/apis-f /tmp/apis-hl
+          $D cat /tmp/apis-hl | grep -q APUSTEST
+          $D ln -sf /tmp/apis-f /tmp/apis-sl
+          $D chmod 600 /tmp/apis-f
+          $D ls -l /tmp/apis-f | grep -q '^-rw'
+          $D chmod 644 /tmp/apis-f
+          $D date +%Y-%m-%d | grep -qE '^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]$'
+          $D date +%s | grep -qE '^[0-9]+$'
+          $D date | grep -qE '^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) '
+          $D sleep 0.1
+          printf 'b\na\nc\n' | $D sort | head -1 | grep -q '^a$'
+          printf 'b\na\nc\n' | $D sort -r | head -1 | grep -q '^c$'
+          printf '10\n9\n100\n' | $D sort -n | head -1 | grep -q '^9$'
+          printf 'a\na\nb\n' | $D uniq | grep -q '^b$'
+          printf 'a\na\nb\n' | $D uniq -c | grep -q '^      2 a$'
+          printf 'a\na\nb\n' | $D uniq -d | grep -q '^a$'
+          printf 'a\na\nb\n' | $D uniq -u | grep -q '^b$'
+          $D df /tmp | awk '$6 == "/tmp"' | grep -q '%'
+          mkdir -p /tmp/apis-du/a/b
+          echo x > /tmp/apis-du/f
+          echo y > /tmp/apis-du/a/b/g
+          $D du -s /tmp/apis-du | awk '{print $2}' | grep -q '/tmp/apis-du$'
+          $D du /tmp/apis-du | awk '{print $2}' | grep -q '/tmp/apis-du/a/b$'
+          $D find /tmp/apis-du | grep -q '/tmp/apis-du/a/b/g$'
+          $D find /tmp/apis-du -name g | grep -q '/tmp/apis-du/a/b/g$'
+          printf 'one two\n' | $D xargs echo | grep -q '^one two$'
+          printf 'x\ny\n' | $D xargs | grep -q '^x y$'
+          sleep 300 & KP=$!
+          $D kill $KP
+          sleep 0.2
+          if kill -0 "$KP" 2>/dev/null; then exit 1; fi
+          $D kill 999999 >/dev/null 2>&1
+          test $? -eq 1
+          $D kill -BAD 1 >/dev/null 2>&1
+          test $? -eq 1
       - name: dashell smoke
         working-directory: userland/dashell
         run: |
