@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod dns;
 pub mod env;
 pub mod errno;
 pub mod fs;

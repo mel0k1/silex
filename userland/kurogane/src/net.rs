@@ -401,3 +401,40 @@ fn dec3(mut v: u8, d: &mut [u8; 3]) -> usize {
         1
     }
 }
+
+pub const POLLIN: u16 = 0x1;
+pub const POLLOUT: u16 = 0x4;
+pub const POLLERR: u16 = 0x8;
+pub const POLLHUP: u16 = 0x10;
+pub const POLLNVAL: u16 = 0x20;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: u16,
+    pub revents: u16,
+}
+
+pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<usize, Errno> {
+    let r = unsafe {
+        sys::syscall3(
+            sys::nr::POLL,
+            fds.as_mut_ptr() as usize,
+            fds.len(),
+            timeout_ms as isize as usize,
+        )
+    };
+    sys::cvt(r)
+}
+
+pub const IP_ADD_MEMBERSHIP: i32 = 35;
+pub const IP_DROP_MEMBERSHIP: i32 = 36;
+
+/// ip_mreq: octets in network (wire) order; pass `ipv4(...).to_be()` values.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IpMreq {
+    pub mr_multiaddr: u32,
+    pub mr_interface: u32,
+}
