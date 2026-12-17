@@ -170,7 +170,7 @@ jobs:
           python3 - <<'PY' &
           import socket, struct
           s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-          s.bind(("127.0.0.1", 53))
+          s.bind(("127.0.0.1", 15353))
           while True:
               d, a = s.recvfrom(512)
               tid = d[:2]
@@ -183,7 +183,7 @@ jobs:
           PY
           DNSPID=$!
           sleep 0.3
-          timeout 20 "$N" dns 127.0.0.1 > /tmp/dnsout 2>&1; RC=$?
+          timeout 20 "$N" dns 127.0.0.1:15353 > /tmp/dnsout 2>&1; RC=$?
           cat /tmp/dnsout
           echo "nettest dns rc=$RC"
           kill $DNSPID 2>/dev/null || true
