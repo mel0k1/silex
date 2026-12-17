@@ -233,6 +233,12 @@ impl RxToken for Rx {
         }
     }
 }
+/// Ethernet frame check for IPv4 multicast destination (ethertype 0x0800,
+/// IPv4 header with version 4, dst IP first nibble 0xE).
+fn is_mcast_frame(b: &[u8]) -> bool {
+    b.len() > 34 && b[12] == 0x08 && b[13] == 0x00 && b[14] & 0x40 == 0x40 && b[30] & 0xF0 == 0xE0
+}
+
 impl TxToken for Tx {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let d = match self.nic {
@@ -241,7 +247,7 @@ impl TxToken for Tx {
                 let mut b = self.loop_q.lock().free.pop().unwrap_or_default();
                 b.resize(len, 0);
                 let r = { let _s = crate::prof::span(crate::prof::P::LoopTx); f(&mut b) };
-                if self.local { self.loop_q.lock().q.push_back(b); }
+                if self.local || is_mcast_frame(&b) { self.loop_q.lock().q.push_back(b); }
                 return r;
             }
         };
@@ -253,6 +259,14 @@ impl TxToken for Tx {
         d.send(len, self.gso, &mut |b| {
             if let Some(cb) = f.take() {
                 out = Some(cb(b));
+            }
+            if is_mcast_frame(b) {
+                let mut lq = self.loop_q.lock();
+                if let Some(mut lb) = lq.free.pop() {
+                    lb.resize(b.len(), 0);
+                    lb.copy_from_slice(b);
+                    lq.q.push_back(lb);
+                }
             }
         });
         match (out, f) {
