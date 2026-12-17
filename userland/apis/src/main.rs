@@ -7,9 +7,11 @@ use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use kurogane::env::Args;
 use kurogane::errno::Errno;
+use kurogane::fs;
 use kurogane::io::{self};
 use kurogane::process;
 use kurogane::stat::{self, Stat};
+use kurogane::time;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -18,6 +20,8 @@ const ENT_MAX: usize = 512;
 const NUM_MAX: usize = 512;
 const READBUF: usize = 4096;
 const ENVADD_CAP: usize = 4096;
+const TAIL_CAP: usize = 65536;
+const LBUF_CAP: usize = 8192;
 
 global_asm!(
     ".globl _start",
@@ -37,6 +41,8 @@ static mut NUM2: [i64; NUM_MAX] = [0; NUM_MAX];
 static mut NCOUNT: usize = 0;
 static mut ENVADD: [u8; ENVADD_CAP] = [0; ENVADD_CAP];
 static mut ENVADD_N: usize = 0;
+static mut TAILBUF: [u8; TAIL_CAP] = [0; TAIL_CAP];
+static mut LBUF: [u8; LBUF_CAP] = [0; LBUF_CAP];
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
@@ -697,6 +703,792 @@ fn echo(args: &Args, first: usize) -> i32 {
     0
 }
 
+fn lower(c: u8) -> u8 {
+    if c.is_ascii_uppercase() {
+        c + 32
+    } else {
+        c
+    }
+}
+
+fn is_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+fn join2(dir: &[u8], name: &[u8], buf: &mut [u8]) -> usize {
+    let dir = strip0(dir);
+    let mut n = dir.len().min(buf.len() - 1);
+    buf[..n].copy_from_slice(&dir[..n]);
+    if n > 0 && buf[n - 1] != b'/' && n < buf.len() - 1 {
+        buf[n] = b'/';
+        n += 1;
+    }
+    let take = name.len().min(buf.len() - 1 - n);
+    buf[n..n + take].copy_from_slice(&name[..take]);
+    n += take;
+    buf[n] = 0;
+    n
+}
+
+fn is_dash(path: &[u8]) -> bool {
+    path.len() >= 1 && path[0] == b'-' && (path.len() == 1 || path[1] == 0)
+}
+
+fn wc_stream(path: &[u8]) -> (i64, i64, i64, Option<Errno>) {
+    let mut lines = 0i64;
+    let mut words = 0i64;
+    let mut bytes = 0i64;
+    let mut in_word = false;
+    let mut buf = [0u8; READBUF];
+    let mut bump = |c: u8| {
+        bytes += 1;
+        if c == b'\n' {
+            lines += 1;
+        }
+        if is_space(c) {
+            in_word = false;
+        } else if !in_word {
+            words += 1;
+            in_word = true;
+        }
+    };
+    if is_dash(path) {
+        loop {
+            match io::read(io::STDIN, &mut buf) {
+                Ok(0) => return (lines, words, bytes, None),
+                Ok(k) => {
+                    for &c in &buf[..k] {
+                        bump(c);
+                    }
+                }
+                Err(e) if e.0 == 4 => continue,
+                Err(e) => return (lines, words, bytes, Some(e)),
+            }
+        }
+    }
+    let fd = match io::open(path, io::O_RDONLY, 0) {
+        Ok(f) => f,
+        Err(e) => return (0, 0, 0, Some(e)),
+    };
+    let mut bad = None;
+    loop {
+        match io::read(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(k) => {
+                for &c in &buf[..k] {
+                    bump(c);
+                }
+            }
+            Err(e) if e.0 == 4 => continue,
+            Err(e) => {
+                bad = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = io::close(fd);
+    (lines, words, bytes, bad)
+}
+
+fn wc_print(l: i64, w: i64, c: i64, lo: bool, wo: bool, co: bool, name: &[u8]) {
+    let mut first_n = true;
+    if lo {
+        write_pad(l, 7);
+        first_n = false;
+    }
+    if wo {
+        if !first_n {
+            out(&[b' ']);
+        }
+        write_pad(w, 7);
+        first_n = false;
+    }
+    if co {
+        if !first_n {
+            out(&[b' ']);
+        }
+        write_pad(c, 7);
+    }
+    if !name.is_empty() {
+        out(&[b' ']);
+        out(name);
+    }
+    out(b"\n");
+}
+
+fn wc(args: &Args, first: usize) -> i32 {
+    let mut lo = false;
+    let mut wo = false;
+    let mut co = false;
+    let mut npath = 0usize;
+    let argc = args.argc();
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if a.len() > 1 && a[0] == b'-' && a[1..].iter().all(|&c| matches!(c, b'l' | b'w' | b'c')) {
+            for &c in &a[1..] {
+                match c {
+                    b'l' => lo = true,
+                    b'w' => wo = true,
+                    _ => co = true,
+                }
+            }
+        } else {
+            npath += 1;
+        }
+        i += 1;
+    }
+    if !lo && !wo && !co {
+        lo = true;
+        wo = true;
+        co = true;
+    }
+    let multi = npath > 1;
+    let mut tl = 0i64;
+    let mut tw = 0i64;
+    let mut tc = 0i64;
+    let mut rc = 0;
+    let mut i = first;
+    while i < argc {
+        let path = unsafe { args.arg(i) }.unwrap_or(b"");
+        if path.len() > 1 && path[0] == b'-' && path[1..].iter().all(|&c| matches!(c, b'l' | b'w' | b'c')) {
+            i += 1;
+            continue;
+        }
+        let (l, w, c, bad) = wc_stream(path);
+        if let Some(e) = bad {
+            err_msg(b"wc", path, e);
+            rc = 1;
+        }
+        let nm = if is_dash(path) {
+            b""
+        } else {
+            strip0(path)
+        };
+        tl += l;
+        tw += w;
+        tc += c;
+        wc_print(l, w, c, lo, wo, co, nm);
+        i += 1;
+    }
+    if multi {
+        wc_print(tl, tw, tc, lo, wo, co, b"total");
+    }
+    if npath == 0 {
+        let (l, w, c, bad) = wc_stream(b"-\0");
+        if let Some(e) = bad {
+            err_msg(b"wc", b"stdin", e);
+            rc = 1;
+        }
+        wc_print(l, w, c, lo, wo, co, b"");
+    }
+    rc
+}
+
+fn head(args: &Args, first: usize) -> i32 {
+    let argc = args.argc();
+    let mut n = 10i64;
+    let mut npath = 0usize;
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if eq(a, b"-n") {
+            i += 1;
+            if i < argc {
+                n = parse_num(strip0(unsafe { args.arg(i) }.unwrap_or(b""))).max(0);
+            }
+        } else if a.len() > 1 && a[0] == b'-' && a[1..].iter().all(|&c| c.is_ascii_digit()) {
+            n = parse_num(&a[1..]).max(0);
+        } else {
+            npath += 1;
+        }
+        i += 1;
+    }
+    let mut rc = 0;
+    let mut i = first;
+    while i < argc {
+        let path = unsafe { args.arg(i) }.unwrap_or(b"");
+        if eq(path, b"-n") || (path.len() > 1 && path[0] == b'-' && path[1..].iter().all(|&c| c.is_ascii_digit())) {
+            if eq(path, b"-n") {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if let Err(e) = head_stream(path, n) {
+            err_msg(b"head", path, e);
+            rc = 1;
+        }
+        i += 1;
+    }
+    if npath == 0 {
+        if let Err(e) = head_stream(b"-\0", n) {
+            err_msg(b"head", b"stdin", e);
+            rc = 1;
+        }
+    }
+    rc
+}
+
+fn head_stream(path: &[u8], n: i64) -> Result<(), Errno> {
+    let own = !is_dash(path);
+    let fd = if own {
+        io::open(path, io::O_RDONLY, 0)?
+    } else {
+        io::STDIN
+    };
+    if n <= 0 {
+        if own {
+            let _ = io::close(fd);
+        }
+        return Ok(());
+    }
+    let mut buf = [0u8; READBUF];
+    let mut left = n;
+    let mut done = false;
+    let mut bad = None;
+    while !done && bad.is_none() {
+        match io::read(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(k) => {
+                let mut seen = 0i64;
+                let mut cut = k;
+                for j in 0..k {
+                    if buf[j] == b'\n' {
+                        seen += 1;
+                        if seen == left {
+                            cut = j + 1;
+                            done = true;
+                            break;
+                        }
+                    }
+                }
+                if io::write(io::STDOUT, &buf[..cut]).is_err() {
+                    break;
+                }
+                left -= seen;
+            }
+            Err(e) if e.0 == 4 => continue,
+            Err(e) => bad = Some(e),
+        }
+    }
+    if own {
+        let _ = io::close(fd);
+    }
+    match bad {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn tail(args: &Args, first: usize) -> i32 {
+    let argc = args.argc();
+    let mut n = 10i64;
+    let mut npath = 0usize;
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if eq(a, b"-n") {
+            i += 1;
+            if i < argc {
+                n = parse_num(strip0(unsafe { args.arg(i) }.unwrap_or(b""))).max(0);
+            }
+        } else if a.len() > 1 && a[0] == b'-' && a[1..].iter().all(|&c| c.is_ascii_digit()) {
+            n = parse_num(&a[1..]).max(0);
+        } else {
+            npath += 1;
+        }
+        i += 1;
+    }
+    let mut rc = 0;
+    let mut i = first;
+    while i < argc {
+        let path = unsafe { args.arg(i) }.unwrap_or(b"");
+        if eq(path, b"-n") || (path.len() > 1 && path[0] == b'-' && path[1..].iter().all(|&c| c.is_ascii_digit())) {
+            if eq(path, b"-n") {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if let Err(e) = tail_stream(path, n) {
+            err_msg(b"tail", path, e);
+            rc = 1;
+        }
+        i += 1;
+    }
+    if npath == 0 {
+        if let Err(e) = tail_stream(b"-\0", n) {
+            err_msg(b"tail", b"stdin", e);
+            rc = 1;
+        }
+    }
+    rc
+}
+
+fn tail_stream(path: &[u8], n: i64) -> Result<(), Errno> {
+    let own = !is_dash(path);
+    let fd = if own {
+        io::open(path, io::O_RDONLY, 0)?
+    } else {
+        io::STDIN
+    };
+    let tb: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(addr_of_mut!(TAILBUF) as *mut u8, TAIL_CAP) };
+    let mut total = 0usize;
+    let mut rbuf = [0u8; READBUF];
+    let mut bad = None;
+    loop {
+        match io::read(fd, &mut rbuf) {
+            Ok(0) => break,
+            Ok(k) => {
+                for j in 0..k {
+                    tb[total % TAIL_CAP] = rbuf[j];
+                    total += 1;
+                }
+            }
+            Err(e) if e.0 == 4 => continue,
+            Err(e) => {
+                bad = Some(e);
+                break;
+            }
+        }
+    }
+    if own {
+        let _ = io::close(fd);
+    }
+    if let Some(e) = bad {
+        return Err(e);
+    }
+    if total == 0 || n <= 0 {
+        return Ok(());
+    }
+    let keep = total.min(TAIL_CAP);
+    let mut nl = 0i64;
+    let mut trail = false;
+    for j in 0..keep {
+        let idx = if total <= TAIL_CAP { j } else { (total - keep + j) % TAIL_CAP };
+        if tb[idx] == b'\n' {
+            nl += 1;
+        }
+    }
+    if keep > 0 && tb[(total - 1) % TAIL_CAP] == b'\n' {
+        trail = true;
+    }
+    let lines = nl + if trail { 0 } else { 1 };
+    let skip = lines - n;
+    let mut start = 0usize;
+    if skip > 0 {
+        let mut seen = 0i64;
+        for j in 0..keep {
+            let idx = if total <= TAIL_CAP { j } else { (total - keep + j) % TAIL_CAP };
+            if tb[idx] == b'\n' {
+                seen += 1;
+                if seen == skip {
+                    start = j + 1;
+                    break;
+                }
+            }
+        }
+        if seen < skip {
+            start = 0;
+        }
+    }
+    let mut obuf = [0u8; READBUF];
+    let mut on = 0usize;
+    for j in start..keep {
+        let idx = if total <= TAIL_CAP { j } else { (total - keep + j) % TAIL_CAP };
+        obuf[on] = tb[idx];
+        on += 1;
+        if on == obuf.len() {
+            let _ = io::write(io::STDOUT, &obuf[..on]);
+            on = 0;
+        }
+    }
+    if on > 0 {
+        let _ = io::write(io::STDOUT, &obuf[..on]);
+    }
+    Ok(())
+}
+
+fn contains_from(line: &[u8], pat: &[u8], ci: bool) -> bool {
+    if pat.is_empty() {
+        return true;
+    }
+    if line.len() < pat.len() {
+        return false;
+    }
+    for i in 0..=line.len() - pat.len() {
+        let mut ok = true;
+        for j in 0..pat.len() {
+            let a = if ci { lower(line[i + j]) } else { line[i + j] };
+            if a != pat[j] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn grep_emit(line: &[u8], no: i64, pat: &[u8], ign: bool, inv: bool, num: bool, cnt: bool, quiet: bool, multi: bool, own: bool, path: &[u8], matches: &mut i64) -> bool {
+    let hit = contains_from(line, pat, ign) != inv;
+    if hit {
+        *matches += 1;
+        if !cnt && !quiet {
+            if multi && own {
+                out(strip0(path));
+                out(b":");
+            }
+            if num {
+                write_num(no as u64);
+                out(b":");
+            }
+            out(line);
+            out(b"\n");
+        }
+    }
+    hit && quiet
+}
+
+fn grep_input(fd: io::Fd, path: &[u8], own: bool, pat: &[u8], ign: bool, inv: bool, num: bool, cnt: bool, quiet: bool, multi: bool) -> (i64, Option<Errno>) {
+    let lbuf: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(addr_of_mut!(LBUF) as *mut u8, LBUF_CAP) };
+    let mut matches = 0i64;
+    let mut lineno = 0i64;
+    let mut llen = 0usize;
+    let mut stop = false;
+    let mut rbuf = [0u8; READBUF];
+    let mut bad = None;
+    while !stop && bad.is_none() {
+        match io::read(fd, &mut rbuf) {
+            Ok(0) => break,
+            Ok(k) => {
+                for &b in &rbuf[..k] {
+                    if b == b'\n' {
+                        lineno += 1;
+                        if grep_emit(&lbuf[..llen], lineno, pat, ign, inv, num, cnt, quiet, multi, own, path, &mut matches) {
+                            stop = true;
+                            llen = 0;
+                            break;
+                        }
+                        llen = 0;
+                    } else if llen + 1 < lbuf.len() {
+                        lbuf[llen] = b;
+                        llen += 1;
+                    } else {
+                        lineno += 1;
+                        if grep_emit(&lbuf[..llen], lineno, pat, ign, inv, num, cnt, quiet, multi, own, path, &mut matches) {
+                            stop = true;
+                            llen = 0;
+                            break;
+                        }
+                        llen = 0;
+                        lbuf[llen] = b;
+                        llen = 1;
+                    }
+                }
+            }
+            Err(e) if e.0 == 4 => continue,
+            Err(e) => {
+                bad = Some(e);
+                break;
+            }
+        }
+    }
+    if bad.is_none() && !stop && llen > 0 {
+        lineno += 1;
+        grep_emit(&lbuf[..llen], lineno, pat, ign, inv, num, cnt, quiet, multi, own, path, &mut matches);
+    }
+    (matches, bad)
+}
+
+fn grep(args: &Args, first: usize) -> i32 {
+    let mut ign = false;
+    let mut inv = false;
+    let mut num = false;
+    let mut cnt = false;
+    let mut quiet = false;
+    let mut pat: Option<&'static [u8]> = None;
+    let mut pat_idx = 0usize;
+    let mut npath = 0usize;
+    let argc = args.argc();
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if eq(a, b"-e") {
+            i += 1;
+            if pat.is_none() {
+                pat = unsafe { args.arg(i) };
+            }
+            i += 1;
+            continue;
+        }
+        if pat.is_none() && a.len() > 1 && a[0] == b'-' && a[1..].iter().all(|&c| matches!(c, b'i' | b'v' | b'n' | b'c' | b'q')) {
+            for &c in &a[1..] {
+                match c {
+                    b'i' => ign = true,
+                    b'v' => inv = true,
+                    b'n' => num = true,
+                    b'c' => cnt = true,
+                    _ => quiet = true,
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if pat.is_none() {
+            pat = unsafe { args.arg(i) };
+            pat_idx = i;
+        } else {
+            npath += 1;
+        }
+        i += 1;
+    }
+    let pat = match pat {
+        Some(p) => strip0(p),
+        None => {
+            err_out(b"apis: grep: no pattern\n");
+            return 2;
+        }
+    };
+    let multi = npath > 1;
+    let mut rc = 0;
+    let mut matched_any = false;
+    let mut i = first;
+    while i < argc {
+        let path = unsafe { args.arg(i) }.unwrap_or(b"");
+        let is_flag = eq(path, b"-e")
+            || (path.len() > 1 && path[0] == b'-' && path[1..].iter().all(|&c| matches!(c, b'i' | b'v' | b'n' | b'c' | b'q')));
+        if is_flag || i == pat_idx {
+            if eq(path, b"-e") {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        let own = !is_dash(path);
+        let fd = if own {
+            match io::open(path, io::O_RDONLY, 0) {
+                Ok(f) => f,
+                Err(e) => {
+                    err_msg(b"grep", path, e);
+                    rc = 2;
+                    i += 1;
+                    continue;
+                }
+            }
+        } else {
+            io::STDIN
+        };
+        let (matches, bad) = grep_input(fd, path, own, pat, ign, inv, num, cnt, quiet, multi);
+        if own {
+            let _ = io::close(fd);
+        }
+        if let Some(e) = bad {
+            err_msg(b"grep", path, e);
+            rc = 2;
+        }
+        if matches > 0 {
+            matched_any = true;
+        }
+        if cnt && bad.is_none() {
+            if multi && own {
+                out(strip0(path));
+                out(b":");
+            }
+            write_num(matches as u64);
+            out(b"\n");
+        }
+        i += 1;
+    }
+    if rc == 0 && !matched_any {
+        rc = 1;
+    }
+    rc
+}
+
+fn mkdir_cmd(args: &Args, first: usize) -> i32 {
+    let mut parents = false;
+    let mut rc = 0;
+    let argc = args.argc();
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if eq(a, b"-p") {
+            parents = true;
+            i += 1;
+            continue;
+        }
+        let mut buf = [0u8; 1024];
+        let p = strip0(a);
+        if p.len() >= buf.len() - 1 {
+            err_out(b"apis: mkdir: path too long\n");
+            rc = 1;
+            i += 1;
+            continue;
+        }
+        buf[..p.len()].copy_from_slice(p);
+        let len = p.len();
+        if !parents {
+            match fs::mkdir(&buf[..len + 1], 0o755) {
+                Ok(_) => {}
+                Err(e) => {
+                    err_msg(b"mkdir", &buf[..len], e);
+                    rc = 1;
+                }
+            }
+        } else {
+            let mut j = 1usize;
+            while j <= len {
+                if j == len || buf[j] == b'/' {
+                    let save = buf[j];
+                    buf[j] = 0;
+                    if j > 0 {
+                        match fs::mkdir(&buf[..j + 1], 0o755) {
+                            Ok(_) => {}
+                            Err(e) if e.0 == 17 => {}
+                            Err(e) => {
+                                err_msg(b"mkdir", &buf[..j], e);
+                                rc = 1;
+                            }
+                        }
+                    }
+                    buf[j] = save;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    rc
+}
+
+fn touch_cmd(args: &Args, first: usize) -> i32 {
+    let mut rc = 0;
+    let argc = args.argc();
+    let mut i = first;
+    while i < argc {
+        let path = unsafe { args.arg(i) }.unwrap_or(b"");
+        match io::open(path, io::O_WRONLY | io::O_CREAT, 0o644) {
+            Ok(fd) => {
+                let _ = io::close(fd);
+            }
+            Err(e) => {
+                err_msg(b"touch", path, e);
+                rc = 1;
+                i += 1;
+                continue;
+            }
+        }
+        if let Err(e) = stat::utimes_now(path) {
+            err_msg(b"touch", path, e);
+            rc = 1;
+        }
+        i += 1;
+    }
+    rc
+}
+
+fn rm(args: &Args, first: usize) -> i32 {
+    let mut rec = false;
+    let mut force = false;
+    let mut rc = 0;
+    let argc = args.argc();
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if a.len() > 1 && a[0] == b'-' && a[1..].iter().all(|&c| matches!(c, b'r' | b'R' | b'f')) {
+            for &c in &a[1..] {
+                match c {
+                    b'f' => force = true,
+                    _ => rec = true,
+                }
+            }
+            i += 1;
+            continue;
+        }
+        rm_one(a, rec, force, &mut rc);
+        i += 1;
+    }
+    rc
+}
+
+fn rm_one(path: &[u8], rec: bool, force: bool, rc: &mut i32) {
+    let st = match stat::stat(path) {
+        Ok(st) => st,
+        Err(e) => {
+            if !(force && e.0 == 2) {
+                err_msg(b"rm", path, e);
+                *rc = 1;
+            }
+            return;
+        }
+    };
+    if st.is_dir() {
+        if !rec {
+            err_out(b"apis: rm: ");
+            err_out(strip0(path));
+            err_out(b": is a directory\n");
+            *rc = 1;
+            return;
+        }
+        rm_dir(path, rc);
+        match fs::rmdir(path) {
+            Ok(_) => {}
+            Err(e) => {
+                if !(force && e.0 == 2) {
+                    err_msg(b"rm", path, e);
+                    *rc = 1;
+                }
+            }
+        }
+    } else {
+        match fs::unlink(path) {
+            Ok(_) => {}
+            Err(e) => {
+                if !(force && e.0 == 2) {
+                    err_msg(b"rm", path, e);
+                    *rc = 1;
+                }
+            }
+        }
+    }
+}
+
+fn rm_dir(dir: &[u8], rc: &mut i32) {
+    let mut dbuf = [0u8; 8192];
+    let fd = match io::open(dir, io::O_RDONLY, 0) {
+        Ok(f) => f,
+        Err(_) => {
+            *rc = 1;
+            return;
+        }
+    };
+    loop {
+        match io::getdents64(fd, &mut dbuf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for d in io::Dirents::new(&dbuf[..n]) {
+                    if eq(d.name, b".") || eq(d.name, b"..") {
+                        continue;
+                    }
+                    let mut full = [0u8; 1024];
+                    let fl = join2(dir, d.name, &mut full);
+                    rm_one(&full[..fl + 1], true, false, rc);
+                }
+            }
+            Err(e) if e.0 == 4 => continue,
+            Err(_) => {
+                *rc = 1;
+                break;
+            }
+        }
+    }
+    let _ = io::close(fd);
+}
+
 fn env_add_push(kv: &[u8]) -> bool {
     let n = unsafe { addr_of!(ENVADD_N).read() };
     if n + kv.len() + 1 > ENVADD_CAP {
@@ -934,6 +1726,381 @@ fn do_reboot() -> i32 {
     }
 }
 
+fn cp_file(src: &[u8], dst: &[u8]) -> Result<(), Errno> {
+    let st = stat::stat(src)?;
+    let sfd = io::open(src, io::O_RDONLY, 0)?;
+    let dfd = match io::open(dst, io::O_WRONLY | io::O_CREAT | io::O_TRUNC, st.mode_bits() & 0o777) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = io::close(sfd);
+            return Err(e);
+        }
+    };
+    let mut buf = [0u8; READBUF];
+    let mut bad = None;
+    loop {
+        match io::read(sfd, &mut buf) {
+            Ok(0) => break,
+            Ok(k) => match io::write(dfd, &buf[..k]) {
+                Ok(w) if w == k => {}
+                Ok(_) => {
+                    bad = Some(Errno(5));
+                    break;
+                }
+                Err(e) if e.0 == 4 => continue,
+                Err(e) => {
+                    bad = Some(e);
+                    break;
+                }
+            },
+            Err(e) if e.0 == 4 => continue,
+            Err(e) => {
+                bad = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = io::close(sfd);
+    let _ = io::close(dfd);
+    match bad {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn cp_dir(src: &[u8], dst: &[u8], rc: &mut i32) {
+    match fs::mkdir(dst, 0o755) {
+        Ok(_) => {}
+        Err(e) if e.0 == 17 => {}
+        Err(e) => {
+            err_msg(b"cp", dst, e);
+            *rc = 1;
+            return;
+        }
+    }
+    let mut dbuf = [0u8; 8192];
+    let fd = match io::open(src, io::O_RDONLY, 0) {
+        Ok(f) => f,
+        Err(_) => {
+            *rc = 1;
+            return;
+        }
+    };
+    loop {
+        match io::getdents64(fd, &mut dbuf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for d in io::Dirents::new(&dbuf[..n]) {
+                    if eq(d.name, b".") || eq(d.name, b"..") {
+                        continue;
+                    }
+                    let mut sbuf = [0u8; 1024];
+                    let mut tbuf = [0u8; 1024];
+                    let sl = join2(src, d.name, &mut sbuf);
+                    let dl = join2(dst, d.name, &mut tbuf);
+                    match stat::stat(&sbuf[..sl + 1]) {
+                        Ok(st) => {
+                            if st.is_dir() {
+                                cp_dir(&sbuf[..sl + 1], &tbuf[..dl + 1], rc);
+                            } else if let Err(e) = cp_file(&sbuf[..sl + 1], &tbuf[..dl + 1]) {
+                                err_msg(b"cp", &sbuf[..sl], e);
+                                *rc = 1;
+                            }
+                        }
+                        Err(e) => {
+                            err_msg(b"cp", &sbuf[..sl], e);
+                            *rc = 1;
+                        }
+                    }
+                }
+            }
+            Err(e) if e.0 == 4 => continue,
+            Err(_) => {
+                *rc = 1;
+                break;
+            }
+        }
+    }
+    let _ = io::close(fd);
+}
+
+fn cp(args: &Args, first: usize) -> i32 {
+    let mut rec = false;
+    let mut nsrc = 0usize;
+    let mut dst_idx = 0usize;
+    let argc = args.argc();
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if a.len() > 1 && a[0] == b'-' && a[1..].iter().all(|&c| matches!(c, b'r' | b'R')) {
+            rec = true;
+        } else {
+            nsrc += 1;
+            dst_idx = i;
+        }
+        i += 1;
+    }
+    if nsrc < 2 {
+        err_out(b"apis: cp: need source and target\n");
+        return 1;
+    }
+    let dst = unsafe { args.arg(dst_idx) }.unwrap_or(b"");
+    let dst_is_dir = match stat::stat(dst) {
+        Ok(st) => st.is_dir(),
+        Err(_) => false,
+    };
+    let mut rc = 0;
+    if nsrc - 1 > 1 && !dst_is_dir {
+        err_out(b"apis: cp: target is not a directory\n");
+        return 1;
+    }
+    let mut i = first;
+    while i < argc {
+        let src = unsafe { args.arg(i) }.unwrap_or(b"");
+        if src.len() > 1 && src[0] == b'-' && src[1..].iter().all(|&c| matches!(c, b'r' | b'R')) || i == dst_idx {
+            i += 1;
+            continue;
+        }
+        let st = match stat::stat(src) {
+            Ok(st) => st,
+            Err(e) => {
+                err_msg(b"cp", src, e);
+                rc = 1;
+                i += 1;
+                continue;
+            }
+        };
+        let mut tbuf = [0u8; 1024];
+        let target: &[u8] = if dst_is_dir {
+            let tl = join2(dst, basename(strip0(src)), &mut tbuf);
+            &tbuf[..tl + 1]
+        } else {
+            dst
+        };
+        if st.is_dir() {
+            if !rec {
+                err_out(b"apis: cp: ");
+                err_out(strip0(src));
+                err_out(b": is a directory\n");
+                rc = 1;
+            } else {
+                cp_dir(src, target, &mut rc);
+            }
+        } else if let Err(e) = cp_file(src, target) {
+            err_msg(b"cp", src, e);
+            rc = 1;
+        }
+        i += 1;
+    }
+    rc
+}
+
+fn mv(args: &Args, first: usize) -> i32 {
+    let mut nsrc = 0usize;
+    let mut dst_idx = 0usize;
+    let argc = args.argc();
+    let mut i = first;
+    while i < argc {
+        let a = unsafe { args.arg(i) }.unwrap_or(b"");
+        if eq(a, b"-f") {
+            i += 1;
+            continue;
+        }
+        nsrc += 1;
+        dst_idx = i;
+        i += 1;
+    }
+    if nsrc < 2 {
+        err_out(b"apis: mv: need source and target\n");
+        return 1;
+    }
+    let dst = unsafe { args.arg(dst_idx) }.unwrap_or(b"");
+    let dst_is_dir = match stat::stat(dst) {
+        Ok(st) => st.is_dir(),
+        Err(_) => false,
+    };
+    let mut rc = 0;
+    if nsrc - 1 > 1 && !dst_is_dir {
+        err_out(b"apis: mv: target is not a directory\n");
+        return 1;
+    }
+    let mut i = first;
+    while i < argc {
+        let src = unsafe { args.arg(i) }.unwrap_or(b"");
+        if eq(src, b"-f") || i == dst_idx {
+            i += 1;
+            continue;
+        }
+        let mut tbuf = [0u8; 1024];
+        let target: &[u8] = if dst_is_dir {
+            let tl = join2(dst, basename(strip0(src)), &mut tbuf);
+            &tbuf[..tl + 1]
+        } else {
+            dst
+        };
+        match fs::rename(src, target) {
+            Ok(_) => {}
+            Err(e) => {
+                err_msg(b"mv", src, e);
+                rc = 1;
+            }
+        }
+        i += 1;
+    }
+    rc
+}
+
+fn sync_cmd() -> i32 {
+    match fs::sync() {
+        Ok(()) => 0,
+        Err(e) => {
+            err_out(b"apis: sync: ");
+            err_out(e.name().as_bytes());
+            err_out(b"\n");
+            1
+        }
+    }
+}
+
+fn memval(s: &[u8], key: &[u8]) -> Option<i64> {
+    let mut i = 0usize;
+    while i < s.len() {
+        let e = s[i..].iter().position(|&c| c == b'\n').map(|p| i + p).unwrap_or(s.len());
+        let line = &s[i..e];
+        if line.starts_with(key) && line.len() > key.len() && line[key.len()] == b':' {
+            let mut j = key.len() + 1;
+            while j < line.len() && line[j] == b' ' {
+                j += 1;
+            }
+            return Some(parse_num(&line[j..]));
+        }
+        i = e + 1;
+    }
+    None
+}
+
+fn free_cmd() -> i32 {
+    let mut buf = [0u8; 4096];
+    let s = match read_file(b"/proc/meminfo\0", &mut buf) {
+        Ok(n) => &buf[..n],
+        Err(e) => {
+            err_msg(b"free", b"/proc/meminfo\0", e);
+            return 1;
+        }
+    };
+    let tot = memval(s, b"MemTotal").unwrap_or(0);
+    let fre = memval(s, b"MemFree").unwrap_or(0);
+    let avl = memval(s, b"MemAvailable").filter(|&v| v > 0).unwrap_or(fre);
+    let used = tot - fre;
+    out(b"           total        used        free   available\n");
+    out(b"Mem:");
+    write_pad(tot, 12);
+    write_pad(used, 12);
+    write_pad(fre, 12);
+    write_pad(avl, 12);
+    out(b"\n");
+    if let Some(st) = memval(s, b"SwapTotal") {
+        let sf = memval(s, b"SwapFree").unwrap_or(0);
+        out(b"Swap:");
+        write_pad(st, 12);
+        write_pad(st - sf, 12);
+        write_pad(sf, 12);
+        out(b"\n");
+    }
+    0
+}
+
+fn print_load(tok: &[u8]) {
+    let dot = tok.iter().position(|&c| c == b'.');
+    match dot {
+        Some(d) => {
+            write_num(parse_num(&tok[..d]) as u64);
+            out(&[b'.']);
+            let fr = &tok[d + 1..];
+            if fr.len() >= 2 {
+                out(&fr[..2]);
+            } else if fr.len() == 1 {
+                out(&[b'0', fr[0]]);
+            } else {
+                out(b"00");
+            }
+        }
+        None => {
+            write_num(parse_num(tok) as u64);
+            out(b".00");
+        }
+    }
+}
+
+fn uptime_cmd() -> i32 {
+    let mut buf = [0u8; 256];
+    let n = match read_file(b"/proc/uptime\0", &mut buf) {
+        Ok(n) => n,
+        Err(e) => {
+            err_msg(b"uptime", b"/proc/uptime\0", e);
+            return 1;
+        }
+    };
+    let s = &buf[..n];
+    let sp = s.iter().position(|&c| c == b' ').unwrap_or(s.len());
+    let tok = &s[..sp];
+    let (isec, _) = match tok.iter().position(|&c| c == b'.') {
+        Some(d) => (parse_num(&tok[..d]), parse_num(&tok[d + 1..])),
+        None => (parse_num(tok), 0i64),
+    };
+    match time::clock_gettime(0) {
+        Ok(ts) => {
+            let day = ts.sec.rem_euclid(86400);
+            write_pad(day / 3600, 2);
+            out(&[b':']);
+            write_pad((day % 3600) / 60, 2);
+            out(&[b':']);
+            write_pad(day % 60, 2);
+        }
+        Err(_) => out(b" ??:??:??"),
+    }
+    out(b" up ");
+    let days = isec / 86400;
+    let rem = isec % 86400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    if days > 0 {
+        write_num(days as u64);
+        out(if days == 1 { b" day, " } else { b" days, " });
+        write_num(h as u64);
+        out(&[b':']);
+        write_pad(m, 2);
+    } else if h > 0 {
+        write_num(h as u64);
+        out(&[b':']);
+        write_pad(m, 2);
+    } else {
+        write_num(m as u64);
+        out(b" min");
+    }
+    out(b", load average:");
+    let mut lbuf = [0u8; 256];
+    if let Ok(ln) = read_file(b"/proc/loadavg\0", &mut lbuf) {
+        let ls = &lbuf[..ln];
+        let mut start = 0usize;
+        let mut k = 0usize;
+        while k < 3 {
+            let e = ls[start..].iter().position(|&c| c == b' ').map(|p| start + p).unwrap_or(ls.len());
+            if k > 0 {
+                out(&[b',']);
+            }
+            out(&[b' ']);
+            print_load(&ls[start..e]);
+            start = e + 1;
+            k += 1;
+        }
+    } else {
+        out(b" 0.00, 0.00, 0.00");
+    }
+    out(b"\n");
+    0
+}
+
 fn version() -> i32 {
     out(b"apis ");
     out(VERSION.as_bytes());
@@ -942,7 +2109,7 @@ fn version() -> i32 {
 }
 
 fn usage() -> i32 {
-    err_out(b"apis: cat, echo, env, ls, ps, poweroff, reboot, version\n");
+    err_out(b"apis: cat, cp, echo, env, free, grep, head, ls, mkdir, mv, ps, poweroff, reboot, rm, sync, tail, touch, uptime, version, wc\n");
     1
 }
 
@@ -960,18 +2127,42 @@ fn rust_main() -> i32 {
     }
     let code = if eq(name, b"cat") {
         cat(&args, first)
+    } else if eq(name, b"cp") {
+        cp(&args, first)
     } else if eq(name, b"echo") {
         echo(&args, first)
     } else if eq(name, b"env") {
         env_cmd(&args, first)
+    } else if eq(name, b"free") {
+        free_cmd()
+    } else if eq(name, b"grep") {
+        grep(&args, first)
+    } else if eq(name, b"head") {
+        head(&args, first)
     } else if eq(name, b"ls") {
         ls(&args, first)
+    } else if eq(name, b"mkdir") {
+        mkdir_cmd(&args, first)
+    } else if eq(name, b"mv") {
+        mv(&args, first)
     } else if eq(name, b"ps") {
         ps()
     } else if eq(name, b"poweroff") {
         poweroff()
     } else if eq(name, b"reboot") {
         do_reboot()
+    } else if eq(name, b"rm") {
+        rm(&args, first)
+    } else if eq(name, b"sync") {
+        sync_cmd()
+    } else if eq(name, b"tail") {
+        tail(&args, first)
+    } else if eq(name, b"touch") {
+        touch_cmd(&args, first)
+    } else if eq(name, b"uptime") {
+        uptime_cmd()
+    } else if eq(name, b"wc") {
+        wc(&args, first)
     } else if eq(name, b"version") {
         version()
     } else {
