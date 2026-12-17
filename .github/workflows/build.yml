@@ -151,6 +151,15 @@ jobs:
           wait "$NC"
           grep -q '^nc-payload$' /tmp/nc-out
           if timeout 10 $D netcat 0.0.0.0 24999 </dev/null >/dev/null 2>&1; then exit 1; else test $? -eq 1; fi
+          mkdir -p /tmp/wget-www
+          printf 'WGET_BODY_OK\n' > /tmp/wget-www/f.txt
+          (cd /tmp/wget-www && python3 -m http.server 24690 --bind 127.0.0.1 >/dev/null 2>&1) &
+          WPID=$!
+          sleep 0.5
+          timeout 15 $D wget http://127.0.0.1:24690/f.txt -O /tmp/wget-out
+          grep -q '^WGET_BODY_OK$' /tmp/wget-out
+          if timeout 15 $D wget http://127.0.0.1:24690/nosuch-x -O /tmp/wget-404 >/dev/null 2>&1; then exit 1; else test $? -eq 1; fi
+          kill $WPID 2>/dev/null || true
       - name: kurogane net smoke
         working-directory: userland/kurogane
         run: |
@@ -327,6 +336,27 @@ jobs:
         run: TIMEOUT=120 scripts/silex-boot.sh --test
       - name: shell boot smoke
         run: TIMEOUT=150 scripts/silex-boot.sh --shell-test
+
+  boot-net:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-11
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            userland/aetheris -> target
+            userland/dashell -> target
+            userland/apis -> target
+      - name: install deps
+        run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 cpio busybox-static
+      - name: netboot smoke
+        run: TIMEOUT=240 scripts/silex-netboot.sh --test
 
   boot-pivot:
     runs-on: ubuntu-latest

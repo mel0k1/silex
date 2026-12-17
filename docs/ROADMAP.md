@@ -22,9 +22,10 @@
 
 - kurogane: socket, bind, listen, accept, connect, sendto, recvfrom для AF_UNIX и AF_INET, poll с PollFd, IP_ADD/DROP_MEMBERSHIP с IpMreq.
 - DNS-резолвер в kurogane::dns: имена из /proc/net/pnp (гость) или /etc/resolv.conf (хост), UDP-запрос A на :53 c poll-таймаутом, парс ответа с компрессией имён.
-- apis: netcat готов — дуплекс через poll без fork (stdin↔socket, полузакрытие SHUT_WR), имена резолвятся через kurogane::dns; wget остаётся.
+- apis: netcat готов — дуплекс через poll без fork (stdin↔socket, полузакрытие SHUT_WR), имена резолвятся через kurogane::dns. wget готов — HTTP/1.0 GET, Content-Length и усечение, poll-таймауты, тело в файл, 404 даёт rc 1.
+- DNS-кэш в aetheris: init пишет /etc/resolv.conf на 127.0.0.1 и форкает кэш — таблица на 16 записей с TTL из ответа, апстримы из /proc/net/pnp (сам себя не форвардит), промахи через kurogane::dns::query4_ttl; hit/miss видны в серийном логе.
 - Ядро: multicast-кадры лупятся локально (is_mcast_frame в Tx::consume), join группы через sockopt; nettest гоняет UDP multicast loopback и DNS на хосте и в госте.
-- Готовность: nc соединяет два процесса на хосте и в госте; wget забирает файл с хоста — следующий шаг.
+- Готовность: nc соединяет два процесса на хосте и в госте; wget забирает файл с хоста в госте (сцена silex-netboot.sh с SLIRP), кэш отвечает из таблицы на второй запрос.
 
 ## Веха 3. Релизы и образ диска
 

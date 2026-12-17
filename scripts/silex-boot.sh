@@ -34,7 +34,7 @@ chmod 755 "$vm/root/init"
 if [[ $mode = --shell || $mode = --shell-test ]]; then
     cp "$APIS" "$vm/root/bin/apis"
     chmod 755 "$vm/root/bin/apis"
-    for a in cat ls ps pidof netcat poweroff reboot echo env cp free grep head mkdir mv rm sync tail touch uptime wc true false ln chmod date sleep sort uniq df du find xargs kill; do ln -s apis "$vm/root/bin/$a"; done
+    for a in cat ls ps pidof netcat wget poweroff reboot echo env cp free grep head mkdir mv rm sync tail touch uptime wc true false ln chmod date sleep sort uniq df du find xargs kill; do ln -s apis "$vm/root/bin/$a"; done
     cp "$DASHELL" "$vm/root/bin/sh"
     chmod 755 "$vm/root/bin/sh"
     cp "$NETTEST" "$vm/root/bin/nettest"
