@@ -218,7 +218,7 @@ jobs:
           sleep 0.5
           printf 'jobs\n' >&3
           sleep 0.5
-          grep -q 'Stopped  sleep 3 &' /tmp/dshout
+          grep -q 'Stopped  sleep 3 &' /tmp/dshout || { echo FIFO-STOP-DUMP; cat /tmp/dshout; ps -o pid=,stat=,comm= -p "$JP" || true; exit 7; }
           printf 'bg\n' >&3
           sleep 0.5
           grep -q '^sleep 3 &$' /tmp/dshout
