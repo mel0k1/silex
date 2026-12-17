@@ -6,6 +6,7 @@ pub mod fs;
 pub mod io;
 pub mod process;
 pub mod signal;
+pub mod stat;
 pub mod sys;
 pub mod termios;
 pub mod time;

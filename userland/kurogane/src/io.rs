@@ -92,11 +92,9 @@ impl<'a> Iterator for Dirents<'a> {
         let rec = &rest[..reclen];
         let mut ino_b = [0u8; 8];
         ino_b.copy_from_slice(&rec[0..8]);
-        let name = if reclen > 19 {
-            &rec[19..reclen - 1]
-        } else {
-            &rec[0..0]
-        };
+        let raw = &rec[19..];
+        let nl = raw.iter().position(|&c| c == 0).unwrap_or(0);
+        let name = if nl > 0 { &raw[..nl] } else { &raw[..0] };
         self.pos += reclen;
         Some(Dirent {
             ino: u64::from_ne_bytes(ino_b),
