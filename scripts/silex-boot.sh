@@ -32,7 +32,7 @@ chmod 755 "$vm/root/init"
 if [[ $mode = --shell || $mode = --shell-test ]]; then
     cp "$APIS" "$vm/root/bin/apis"
     chmod 755 "$vm/root/bin/apis"
-    for a in cat ls ps poweroff reboot echo env; do ln -s apis "$vm/root/bin/$a"; done
+    for a in cat ls ps poweroff reboot echo env cp free grep head mkdir mv rm sync tail touch uptime wc; do ln -s apis "$vm/root/bin/$a"; done
     cp "$DASHELL" "$vm/root/bin/sh"
     chmod 755 "$vm/root/bin/sh"
 fi
@@ -62,7 +62,7 @@ if [[ $mode = --test ]]; then
     grep -q 'init ok' "$vm/serial.log"
     grep -q 'init exited with status 0x0' "$vm/serial.log"
 elif [[ $mode = --shell-test ]]; then
-    (sleep 25; printf 'version\necho SHELL_BOOT_OK\nver\t\napis version\napis echo BEE_WORKS\napis env PIGEON=xx apis env\nls /bin\ncat /proc/version\nps\nexit\n'; sleep 3; printf 'poweroff -f\n') | timeout -k 2 "${TIMEOUT:-150}" qemu-system-x86_64 "${args[@]}" \
+    (sleep 30; printf 'version\necho SHELL_BOOT_OK\nver\t\napis version\napis echo BEE_WORKS\napis env PIGEON=xx apis env\nls /bin\ncat /proc/version\nps\napis wc /etc/hostname\napis head -n 1 /etc/hostname\napis grep -c silex /etc/hostname\napis mkdir d1\napis touch d1/f\napis cp d1/f d1/g\napis mv d1/g d1/h\napis ls d1\napis rm -r d1\napis ls d1\napis free\napis uptime\nexit\n'; sleep 3; printf 'poweroff -f\n') | timeout -k 2 "${TIMEOUT:-150}" qemu-system-x86_64 "${args[@]}" \
         -append 'console=ttyS0' > "$vm/serial.log" 2>&1 || rc=$?
     cat "$vm/serial.log"
     grep -q 'dashell 0.1.0' "$vm/serial.log"
@@ -73,6 +73,12 @@ elif [[ $mode = --shell-test ]]; then
     grep -q '^PIGEON=xx' "$vm/serial.log"
     grep -q '(ferrite)' "$vm/serial.log"
     grep -qE '^ *1 +0 +S +init' "$vm/serial.log"
+    grep -qE '^ +1 +1 +6 /etc/hostname' "$vm/serial.log"
+    grep -q '^silex' "$vm/serial.log"
+    grep -q '^1' "$vm/serial.log"
+    grep -q 'apis: ls: d1: ENOENT' "$vm/serial.log"
+    grep -q '^Mem:' "$vm/serial.log"
+    grep -q ' up ' "$vm/serial.log"
 else
     qemu-system-x86_64 "${args[@]}" -append 'console=ttyS0' || rc=$?
 fi
