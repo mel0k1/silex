@@ -1,6 +1,8 @@
 #!/bin/sh
 # pivot_root smoke: boot with aetheris in initramfs, mount ext4 NVMe rootfs,
-# pivot_root into it and exec /init from the disk (no kernel root= swap).
+# pivot_root into it and exec /init2 from the disk (no kernel root= swap).
+# The disk rootfs is fully Silex: dashell as the shell, apis with all applet
+# symlinks, aetheris only in the initramfs. No busybox on host or guest.
 # Boot is TCG-only so it runs everywhere (CI included).
 set -e
 cd "$(dirname "$0")/.."
@@ -10,6 +12,7 @@ MEM=${MEM:-1G}
 PROFILE=${PROFILE:-release}
 TIMEOUT=${TIMEOUT:-240}
 DIR=build/pivot-root
+ROOT=$(pwd)
 mkdir -p "$DIR"
 
 if [ "$PROFILE" = release ]; then
@@ -19,13 +22,12 @@ else
     cargo build -q
     KBIN=target/x86_64-unknown-none/debug/ferrite
 fi
-
-BB=$(command -v busybox || true)
-[ -n "$BB" ] || { echo "busybox not found on host" >&2; exit 2; }
 DASHELL=userland/dashell/target/x86_64-unknown-none/release/dashell
+APIS=userland/apis/target/x86_64-unknown-none/release/apis
 
 (cd userland/aetheris && cargo build --release)
 (cd userland/dashell && cargo build --release)
+(cd userland/apis && cargo build --release)
 AETHERIS=userland/aetheris/target/x86_64-unknown-none/release/aetheris
 
 WORK=$(mktemp -d /tmp/ferrite-pivot.XXXXXX)
@@ -33,31 +35,19 @@ trap 'rm -rf "$WORK"' EXIT
 
 # 1. whole-disk ext4 rootfs image seeded from a host directory
 ROOT_SRC="$WORK/rootfs"
-mkdir -p "$ROOT_SRC/bin" "$ROOT_SRC/dev" "$ROOT_SRC/proc" "$ROOT_SRC/sys" "$ROOT_SRC/old"
-cp "$BB" "$ROOT_SRC/bin/busybox"
-chmod 755 "$ROOT_SRC/bin/busybox"
-for a in sh cat mount poweroff echo ls grep; do
-    ln -s busybox "$ROOT_SRC/bin/$a"
-done
-printf 'PIVOT_EXT4_ROOT_OK=1\n' > "$ROOT_SRC/rootfs.marker"
+mkdir -p "$ROOT_SRC/bin" "$ROOT_SRC/dev" "$ROOT_SRC/proc" "$ROOT_SRC/sys" "$ROOT_SRC/etc" "$ROOT_SRC/old"
 cp "$DASHELL" "$ROOT_SRC/init2"
-chmod 755 "$ROOT_SRC/init2"
-
-cat > "$ROOT_SRC/init" <<'EOF'
-#!/bin/sh
-export PATH=/bin
-echo "NEW_ROOT_PWD=$(pwd)"
-echo "M_PATH=$PATH"
-/bin/busybox mount -t proc proc /proc && echo M2_OK || echo M2_FAIL
-/bin/busybox ls -l /bin
-echo M3_SYMLINK_EXEC
-/bin/mount -t proc proc /proc && echo M3_OK || echo M3_FAIL
-echo M4_PATH_EXEC
-mount -t proc proc /proc && echo M4_OK || echo M4_FAIL
-/bin/busybox cat /rootfs.marker
-/bin/busybox poweroff -f
-EOF
-chmod 755 "$ROOT_SRC/init"
+cp "$DASHELL" "$ROOT_SRC/bin/dashell"
+cp "$APIS" "$ROOT_SRC/bin/apis"
+chmod 755 "$ROOT_SRC/init2" "$ROOT_SRC/bin/dashell" "$ROOT_SRC/bin/apis"
+ln -s dashell "$ROOT_SRC/bin/sh"
+for a in cat ls ps echo env wc head tail grep mkdir touch rm cp mv sync free uptime poweroff reboot; do
+    ln -s apis "$ROOT_SRC/bin/$a"
+done
+printf 'silex\n' > "$ROOT_SRC/etc/hostname"
+printf 'PIVOT_EXT4_ROOT_OK=1\n' > "$ROOT_SRC/rootfs.marker"
+printf 'echo SCRIPT_APIS_OK\napis echo SCRIPT_FROM_DISK_OK\n' > "$ROOT_SRC/etc/smoke.sh"
+chmod 755 "$ROOT_SRC/etc/smoke.sh"
 
 DISK_IMG="$DIR/pivot-disk.img"
 truncate -s 96M "$DISK_IMG"
@@ -68,12 +58,16 @@ INITRD="$DIR/pivot.cpio"
 mkdir -p "$WORK/cpio"
 cp "$AETHERIS" "$WORK/cpio/init"
 chmod 755 "$WORK/cpio/init"
-(cd "$WORK/cpio"; find . | sort | cpio -o -H newc -R 0:0 --quiet) > "$INITRD"
+if command -v cpio >/dev/null 2>&1; then
+    (cd "$WORK/cpio"; find . | sort | cpio -o -H newc -R 0:0 --quiet) > "$INITRD"
+else
+    (cd "$WORK/cpio"; find . | sort | python3 "$ROOT/scripts/mkcpio.py") > "$INITRD"
+fi
 
 # 3. boot under TCG with initramfs + NVMe disk
 LOG="$DIR/pivot.log"
 rm -f "$LOG"
-( i=0; while [ $i -lt 150 ] && ! grep -q 'pivot exec' "$LOG" 2>/dev/null; do sleep 2; i=$((i+1)); done; printf 'version\necho ROOT_LISTING: /*\necho BIN_LISTING: /bin/*\necho BIN_CD:; cd /bin; echo *\nexit\n' ) | timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
+( i=0; while [ $i -lt 150 ] && ! grep -q 'pivot exec' "$LOG" 2>/dev/null; do sleep 2; i=$((i+1)); done; sleep 1; printf 'version\napis echo PIVOT_APIS_OK\ncat /rootfs.marker\nwc -l /etc/hostname\nmkdir /d1\ntouch /d1/f1\ncp /rootfs.marker /f2\ncat /f2\nls /d1\ndashell /etc/smoke.sh\nrm -r /d1\nrm /f2\nls /d1\nls /f2\npoweroff\n' ) | timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
     -machine q35 -accel tcg -cpu max -smp "$SMP" -m "$MEM" \
     -display none -monitor none -serial stdio -no-reboot -nic none \
     -device isa-debug-exit,iobase=0xf4,iosize=4 \
@@ -89,4 +83,12 @@ grep -q 'pivot mount ok' "$LOG" || { echo "FAIL: ext4 mount by init failed" >&2;
 grep -q 'pivot ok' "$LOG" || { echo "FAIL: pivot_root failed" >&2; exit 1; }
 grep -q 'pivot exec' "$LOG" || { echo "FAIL: exec from new root missing" >&2; exit 1; }
 grep -q 'dashell 0.1.0' "$LOG" || { echo "FAIL: dashell binary did not run from ext4 root" >&2; exit 1; }
-echo "PASS: pivot_root into ext4 NVMe rootfs, /init executed from disk"
+grep -q 'PIVOT_APIS_OK' "$LOG" || { echo "FAIL: apis echo from disk root" >&2; exit 1; }
+grep -q 'PIVOT_EXT4_ROOT_OK=1' "$LOG" || { echo "FAIL: apis cat from disk root" >&2; exit 1; }
+grep -q '1 /etc/hostname' "$LOG" || { echo "FAIL: apis wc from disk root" >&2; exit 1; }
+grep -q 'f1' "$LOG" || { echo "FAIL: apis ls from disk root" >&2; exit 1; }
+grep -q 'SCRIPT_APIS_OK' "$LOG" || { echo "FAIL: dashell script mode from disk" >&2; exit 1; }
+grep -q 'SCRIPT_FROM_DISK_OK' "$LOG" || { echo "FAIL: apis inside dashell script from disk" >&2; exit 1; }
+[ "$(grep -c 'PIVOT_EXT4_ROOT_OK=1' "$LOG")" -ge 2 ] || { echo "FAIL: apis cp+cat from disk root" >&2; exit 1; }
+grep -q 'ENOENT' "$LOG" || { echo "FAIL: apis rm left files behind" >&2; exit 1; }
+echo "PASS: pivot_root into ext4 NVMe rootfs, dashell and apis served from disk, no busybox"
