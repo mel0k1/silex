@@ -103,7 +103,6 @@ jobs:
       - name: dashell smoke
         working-directory: userland/dashell
         run: |
-          set -x
           D=./target/x86_64-unknown-none/release/dashell
           $D -c 'echo dashell ok' | grep -q 'dashell ok'
           $D -c 'echo p | cat' | grep -q '^p$'
