@@ -28,7 +28,8 @@ NETTEST=userland/kurogane/target/x86_64-unknown-none/release/nettest
 mkdir -p build
 vm=$(mktemp -d build/silex-netboot.XXXXXXXX)
 trap 'rm -rf -- "$vm"' EXIT
-mkdir -p "$vm/root"/{bin,dev,etc,proc,sys,tmp,www}
+mkdir -p "$vm/root"/{bin,dev,etc,proc,sys,tmp}
+mkdir -p "$vm/www"
 printf 'silex\n' > "$vm/root/etc/hostname"
 cp "$AETHERIS" "$vm/root/init"
 chmod 755 "$vm/root/init"
