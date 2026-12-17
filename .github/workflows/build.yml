@@ -106,12 +106,7 @@ jobs:
           set -x
           D=./target/x86_64-unknown-none/release/dashell
           $D -c 'echo dashell ok' | grep -q 'dashell ok'
-          env | wc -l
-          $D -c 'echo PATH=[$PATH]'
-          $D -c 'env' | head -3
-          $D -c 'echo p | cat' > /tmp/s2out || true
-          cat /tmp/s2out
-          grep -q '^p$' /tmp/s2out
+          $D -c 'echo p | cat' | grep -q '^p$'
           $D -c 'echo x > /tmp/dashell-ci; cat < /tmp/dashell-ci' | grep -q '^x$'
           $D -c 'false; echo status=$?' | grep -q 'status=1'
           $D -c 'export FOO=bar; echo v=$FOO' | grep -q 'v=bar'

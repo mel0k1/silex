@@ -816,7 +816,7 @@ fn env_cmd(args: &Args, first: usize) -> i32 {
         }
         j += 1;
     }
-    let mut envp: [*const u8; 128] = [core::ptr::null(); 128];
+    let mut envp: [*const u8; 256] = [core::ptr::null(); 256];
     let mut ei = 0usize;
     if !empty {
         let mut n = 0;
