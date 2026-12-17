@@ -25,7 +25,8 @@ APIS=userland/apis/target/x86_64-unknown-none/release/apis
 mkdir -p build
 vm=$(mktemp -d build/silex-boot.XXXXXXXX)
 trap 'rm -rf -- "$vm"' EXIT
-mkdir -p "$vm/root"/{bin,dev,proc,sys,tmp}
+mkdir -p "$vm/root"/{bin,dev,etc,proc,sys,tmp}
+printf 'silex\n' > "$vm/root/etc/hostname"
 cp "$AETHERIS" "$vm/root/init"
 chmod 755 "$vm/root/init"
 if [[ $mode = --shell || $mode = --shell-test ]]; then
@@ -51,6 +52,7 @@ if [[ $mode = --test ]]; then
     grep -q 'mount proc ok' "$vm/serial.log"
     grep -q 'mount sysfs ok' "$vm/serial.log"
     grep -q 'mount devtmpfs ok' "$vm/serial.log"
+    grep -q 'hostname ok' "$vm/serial.log"
     grep -q 'signal ok' "$vm/serial.log"
     grep -q 'readdir' "$vm/serial.log"
     grep -q 'init child ok' "$vm/serial.log"

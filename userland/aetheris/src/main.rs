@@ -29,6 +29,16 @@ extern "C" fn on_usr1(_: i32) {
     SIGUSR1_SEEN.store(true, Ordering::SeqCst);
 }
 
+extern "C" fn on_poweroff(_: i32) {
+    process::reboot(kurogane::stat::RB_POWER_OFF).ok();
+    process::exit(0)
+}
+
+extern "C" fn on_reboot(_: i32) {
+    process::reboot(kurogane::stat::RB_AUTOBOOT).ok();
+    process::exit(0)
+}
+
 fn rust_main() -> ! {
     banner();
     let args = unsafe { Args::from_sp(INIT_RSP.load(Ordering::Relaxed)) };
@@ -141,9 +151,13 @@ fn init_test() -> ! {
     let _ = io::write(io::STDOUT, b"init ok\n");
     flush_delay();
     process::exit(0)
-}fn init_main() -> ! {
+}
+
+fn init_main() -> ! {
     mounts();
     ignore_boot_signals();
+    power_signals();
+    set_hostname();
     if cmdline_has(b"silex-pivot") {
         pivot_main();
     }
@@ -154,6 +168,39 @@ fn init_test() -> ! {
         process::exit(0)
     }
     shell_loop()
+}
+
+fn power_signals() {
+    let off = SigAction::new(on_poweroff, 0);
+    unsafe { signal::sigaction(signal::SIGUSR1, &off, None) }.ok();
+    let boot = SigAction::new(on_reboot, 0);
+    unsafe { signal::sigaction(signal::SIGUSR2, &boot, None) }.ok();
+}
+
+fn set_hostname() {
+    let mut buf = [0u8; 64];
+    let mut n = 0usize;
+    if let Ok(fd) = io::open(b"/etc/hostname\0", io::O_RDONLY, 0) {
+        n = io::read(fd, &mut buf).unwrap_or(0);
+        let _ = io::close(fd);
+    }
+    while n > 0 && (buf[n - 1] == b'\n' || buf[n - 1] == b'\r' || buf[n - 1] == b'\0') {
+        n -= 1;
+    }
+    if n == 0 {
+        buf[..5].copy_from_slice(b"silex");
+        n = 5;
+    }
+    match process::sethostname(&buf[..n]) {
+        Ok(_) => {
+            let _ = io::write(io::STDOUT, b"hostname ok\n");
+        }
+        Err(e) => {
+            let _ = io::write(io::STDOUT, b"hostname fail ");
+            let _ = io::write(io::STDOUT, e.name().as_bytes());
+            let _ = io::write(io::STDOUT, b"\n");
+        }
+    }
 }
 
 fn ignore_boot_signals() {
@@ -193,10 +240,12 @@ fn shell_loop() -> ! {
                         break;
                     }
                 }
+                Err(e) if e.0 == 4 => continue,
                 Err(_) => break,
             }
         }
         let _ = io::write(io::STDOUT, b"aetheris: shell exited, respawning\n");
+        time::nanosleep(&Timespec::from_millis(500)).ok();
     }
 }
 
