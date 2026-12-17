@@ -7,6 +7,8 @@ pub const TCSETS: u64 = 0x5402;
 pub const TCSETSW: u64 = 0x5403;
 pub const TCSETSF: u64 = 0x5404;
 pub const TIOCSCTTY: u64 = 0x540E;
+pub const TIOCGPGRP: u64 = 0x540F;
+pub const TIOCSPGRP: u64 = 0x5410;
 
 pub const IGNBRK: u32 = 0o1;
 pub const BRKINT: u32 = 0o2;
@@ -82,4 +84,15 @@ pub fn tcsetattr(fd: Fd, when: u64, t: &Termios) -> Result<(), Errno> {
 pub fn isatty(fd: Fd) -> bool {
     let mut t = Termios::zeroed();
     unsafe { ioctl(fd, TCGETS, &mut t as *mut Termios as usize) }.is_ok()
+}
+
+pub fn tcgetpgrp(fd: Fd) -> Result<i32, Errno> {
+    let mut p: i32 = 0;
+    unsafe { ioctl(fd, TIOCGPGRP, &mut p as *mut i32 as usize)? };
+    Ok(p)
+}
+
+pub fn tcsetpgrp(fd: Fd, pgid: i32) -> Result<(), Errno> {
+    unsafe { ioctl(fd, TIOCSPGRP, &pgid as *const i32 as usize)? };
+    Ok(())
 }
