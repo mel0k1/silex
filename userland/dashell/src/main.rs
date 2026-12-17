@@ -1088,8 +1088,12 @@ fn job_bg(words: &[&[u8]]) -> i32 {
     let pid = job_read(i).pid;
     let _ = signal::kill(pid, signal::SIGCONT);
     job_set_state(i, JS_RUN);
-    out(job_cmd_slice(i));
-    out(b" &\n");
+    let c = job_cmd_slice(i);
+    out(c);
+    if c[c.len() - 1] != b'&' {
+        out(b" &");
+    }
+    out(b"\n");
     0
 }
 
