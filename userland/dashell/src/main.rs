@@ -26,7 +26,28 @@ const ENV_MAX: usize = 256;
 const ENT_MAX: usize = 512;
 const HIST_MAX: usize = 32;
 const PEND_MAX: usize = 128;
-const BUILTINS: [&[u8]; 7] = [b"cd", b"pwd", b"echo", b"exit", b"env", b"export", b"version"];
+const BUILTINS: [&[u8]; 12] = [
+    b"cd",
+    b"pwd",
+    b"echo",
+    b"exit",
+    b"env",
+    b"export",
+    b"version",
+    b"test",
+    b"[",
+    b"jobs",
+    b"fg",
+    b"bg",
+];
+const WNOHANG: i32 = 1;
+const WUNTRACED: i32 = 2;
+const WCONTINUED: i32 = 8;
+const JOB_MAX: usize = 8;
+const JOB_CMD_MAX: usize = 48;
+const JS_RUN: u8 = 1;
+const JS_STOP: u8 = 2;
+const JS_DONE: u8 = 3;
 const CAND_MAX: usize = 48;
 const CAND_NAME_MAX: usize = 64;
 
@@ -60,6 +81,30 @@ static mut HD_BLEN: usize = 0;
 static mut HD_SEG: [u8; LINE_MAX] = [0; LINE_MAX];
 static mut HD_SLEN: usize = 0;
 static mut PATHS_N: usize = 0;
+static INTERACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+struct Job {
+    jid: i32,
+    pid: i32,
+    state: u8,
+    cmd: [u8; JOB_CMD_MAX],
+    clen: usize,
+}
+
+impl Job {
+    const fn new() -> Job {
+        Job {
+            jid: 0,
+            pid: 0,
+            state: 0,
+            cmd: [0; JOB_CMD_MAX],
+            clen: 0,
+        }
+    }
+}
+
+static mut JOBS: [Job; JOB_MAX] = [Job::new(); JOB_MAX];
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
@@ -562,6 +607,11 @@ fn is_builtin(name: &[u8]) -> bool {
         || eq(name, b"env")
         || eq(name, b"export")
         || eq(name, b"version")
+        || eq(name, b"test")
+        || eq(name, b"[")
+        || eq(name, b"jobs")
+        || eq(name, b"fg")
+        || eq(name, b"bg")
 }
 
 fn num_parse(b: &[u8]) -> Option<i32> {
@@ -666,9 +716,381 @@ fn builtin_run(name: &[u8], words: &[&[u8]], env: &mut Env) -> i32 {
             LAST_STATUS.load(Ordering::Relaxed)
         };
         shell_exit(code & 0xff)
+    } else if eq(name, b"test") || eq(name, b"[") {
+        test_run(name, words)
+    } else if eq(name, b"jobs") {
+        jobs_poll();
+        jobs_list();
+        0
+    } else if eq(name, b"fg") {
+        job_fg(words)
+    } else if eq(name, b"bg") {
+        job_bg(words)
     } else {
         0
     }
+}
+
+fn file_probe(v: &[u8], op: &[u8]) -> Result<bool, ()> {
+    if v.is_empty() || v.len() >= PATH_MAX {
+        return Ok(false);
+    }
+    let mut buf = [0u8; PATH_MAX];
+    buf[..v.len()].copy_from_slice(v);
+    let path = &buf[..v.len() + 1];
+    if eq(op, b"-L") || eq(op, b"-h") {
+        return Ok(stat::lstat(path).map(|s| s.is_lnk()).unwrap_or(false));
+    }
+    let st = match stat::stat(path) {
+        Ok(s) => s,
+        Err(_) => return Ok(false),
+    };
+    if eq(op, b"-e") {
+        return Ok(true);
+    }
+    if eq(op, b"-d") {
+        return Ok(st.is_dir());
+    }
+    if eq(op, b"-f") {
+        return Ok(st.is_reg());
+    }
+    if eq(op, b"-s") {
+        return Ok(st.size > 0);
+    }
+    if eq(op, b"-r") {
+        return Ok(st.mode_bits() & 0o444 != 0);
+    }
+    if eq(op, b"-w") {
+        return Ok(st.mode_bits() & 0o222 != 0);
+    }
+    if eq(op, b"-x") {
+        return Ok(st.mode_bits() & 0o111 != 0);
+    }
+    Err(())
+}
+
+fn t_unary(op: &[u8], v: &[u8]) -> Result<bool, ()> {
+    if eq(op, b"-z") {
+        return Ok(v.is_empty());
+    }
+    if eq(op, b"-n") {
+        return Ok(!v.is_empty());
+    }
+    file_probe(v, op)
+}
+
+fn t_binary(x: &[u8], op: &[u8], y: &[u8]) -> Result<bool, ()> {
+    if eq(op, b"=") || eq(op, b"==") {
+        return Ok(x == y);
+    }
+    if eq(op, b"!=") {
+        return Ok(x != y);
+    }
+    let a = num_parse(x).ok_or(())?;
+    let b = num_parse(y).ok_or(())?;
+    if eq(op, b"-eq") {
+        return Ok(a == b);
+    }
+    if eq(op, b"-ne") {
+        return Ok(a != b);
+    }
+    if eq(op, b"-lt") {
+        return Ok(a < b);
+    }
+    if eq(op, b"-le") {
+        return Ok(a <= b);
+    }
+    if eq(op, b"-gt") {
+        return Ok(a > b);
+    }
+    if eq(op, b"-ge") {
+        return Ok(a >= b);
+    }
+    Err(())
+}
+
+fn t_primary(a: &[&[u8]]) -> Result<bool, ()> {
+    match a.len() {
+        1 => Ok(!a[0].is_empty()),
+        2 => t_unary(a[0], a[1]),
+        3 => t_binary(a[0], a[1], a[2]),
+        _ => Err(()),
+    }
+}
+
+fn t_not(a: &[&[u8]]) -> Result<bool, ()> {
+    if a.len() > 1 && eq(a[0], b"!") {
+        return Ok(!t_not(&a[1..])?);
+    }
+    t_primary(a)
+}
+
+fn t_and(a: &[&[u8]]) -> Result<bool, ()> {
+    let mut i = 1;
+    while i + 1 < a.len() {
+        if eq(a[i], b"-a") {
+            return Ok(t_and(&a[..i])? && t_and(&a[i + 1..])?);
+        }
+        i += 1;
+    }
+    t_not(a)
+}
+
+fn t_or(a: &[&[u8]]) -> Result<bool, ()> {
+    let mut i = 1;
+    while i + 1 < a.len() {
+        if eq(a[i], b"-o") {
+            return Ok(t_or(&a[..i])? || t_or(&a[i + 1..])?);
+        }
+        i += 1;
+    }
+    t_and(a)
+}
+
+fn test_run(name: &[u8], words: &[&[u8]]) -> i32 {
+    let mut a: [&[u8]; WORDS_MAX] = [b""; WORDS_MAX];
+    let mut n = 0usize;
+    if eq(name, b"[") {
+        if words.len() < 2 || words[words.len() - 1] != b"]" {
+            out(b"dashell: [: missing ]\n");
+            return 2;
+        }
+        for w in &words[1..words.len() - 1] {
+            a[n] = w;
+            n += 1;
+        }
+    } else {
+        for w in &words[1..] {
+            a[n] = w;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return 1;
+    }
+    match t_or(&a[..n]) {
+        Ok(v) => {
+            if v {
+                0
+            } else {
+                1
+            }
+        }
+        Err(()) => {
+            out(b"dashell: ");
+            out(name);
+            out(b": unexpected argument\n");
+            2
+        }
+    }
+}
+
+fn jobs_ptr() -> *mut Job {
+    addr_of!(JOBS) as *mut Job
+}
+
+fn job_read(i: usize) -> Job {
+    unsafe { jobs_ptr().add(i).read() }
+}
+
+fn job_cmd_slice(i: usize) -> &'static [u8] {
+    unsafe {
+        let j = jobs_ptr().add(i);
+        core::slice::from_raw_parts((*j).cmd.as_ptr(), (*j).clen)
+    }
+}
+
+fn job_free(i: usize) {
+    unsafe { jobs_ptr().add(i).write(Job::new()) }
+}
+
+fn job_set_state(i: usize, st: u8) {
+    unsafe { (*jobs_ptr().add(i)).state = st }
+}
+
+fn job_by_jid(jid: i32) -> Option<usize> {
+    for i in 0..JOB_MAX {
+        let j = job_read(i);
+        if j.state != 0 && j.jid == jid {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn job_last() -> Option<usize> {
+    let mut best: Option<(usize, i32)> = None;
+    for i in 0..JOB_MAX {
+        let j = job_read(i);
+        if j.state != 0 && best.map(|(_, b)| j.jid > b).unwrap_or(true) {
+            best = Some((i, j.jid));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+fn job_add(pid: i32, seg: &[u8]) -> i32 {
+    let mut jid = 1;
+    for i in 0..JOB_MAX {
+        let j = job_read(i);
+        if j.state != 0 && j.jid >= jid {
+            jid = j.jid + 1;
+        }
+    }
+    let mut slot = None;
+    for i in 0..JOB_MAX {
+        if job_read(i).state == 0 {
+            slot = Some(i);
+            break;
+        }
+    }
+    let Some(i) = slot else { return 0 };
+    let l = seg.len().min(JOB_CMD_MAX);
+    let mut cmd = [0u8; JOB_CMD_MAX];
+    cmd[..l].copy_from_slice(&seg[..l]);
+    unsafe {
+        let j = jobs_ptr().add(i);
+        (*j).jid = jid;
+        (*j).pid = pid;
+        (*j).state = JS_RUN;
+        (*j).cmd = cmd;
+        (*j).clen = l;
+    }
+    jid
+}
+
+fn job_pick(words: &[&[u8]]) -> Option<usize> {
+    if words.len() < 2 {
+        return job_last();
+    }
+    let mut spec = words[1];
+    if spec.first() == Some(&b'%') {
+        spec = &spec[1..];
+    }
+    let n = num_parse(spec)?;
+    job_by_jid(n)
+}
+
+fn jobs_poll() {
+    let interactive = INTERACTIVE.load(Ordering::Relaxed);
+    for i in 0..JOB_MAX {
+        let j = job_read(i);
+        if j.state == 0 || j.state == JS_DONE {
+            continue;
+        }
+        match process::wait4(j.pid, WNOHANG | WUNTRACED | WCONTINUED) {
+            Ok((0, _)) => {}
+            Ok((_, st)) => {
+                if st == 0xffff {
+                    job_set_state(i, JS_RUN);
+                } else if st & 0xff == 0x7f {
+                    job_set_state(i, JS_STOP);
+                } else {
+                    job_set_state(i, JS_DONE);
+                    if interactive {
+                        out(b"[");
+                        write_num(j.jid as u64);
+                        out(b"]  Done  ");
+                        out(job_cmd_slice(i));
+                        out(b"\n");
+                        job_free(i);
+                    }
+                }
+            }
+            Err(_) => job_set_state(i, JS_DONE),
+        }
+    }
+}
+
+fn jobs_list() {
+    for i in 0..JOB_MAX {
+        let j = job_read(i);
+        if j.state == 0 {
+            continue;
+        }
+        out(b"[");
+        write_num(j.jid as u64);
+        out(b"]  ");
+        write_num(j.pid as u64);
+        out(b"  ");
+        let s: &[u8] = match j.state {
+            JS_RUN => b"Running",
+            JS_STOP => b"Stopped",
+            _ => b"Done",
+        };
+        out(s);
+        out(b"  ");
+        out(job_cmd_slice(i));
+        out(b"\n");
+        if j.state == JS_DONE {
+            job_free(i);
+        }
+    }
+}
+
+fn job_wait(i: usize) -> i32 {
+    loop {
+        let pid = job_read(i).pid;
+        match process::wait4(pid, WUNTRACED | WCONTINUED) {
+            Ok((_, st)) => {
+                if st == 0xffff {
+                    job_set_state(i, JS_RUN);
+                    continue;
+                }
+                if st & 0xff == 0x7f {
+                    job_set_state(i, JS_STOP);
+                    out(b"[");
+                    let j = job_read(i);
+                    write_num(j.jid as u64);
+                    out(b"]  Stopped  ");
+                    out(job_cmd_slice(i));
+                    out(b"\n");
+                    return 128 + ((st >> 8) & 0x7f);
+                }
+                job_free(i);
+                return status_code(st);
+            }
+            Err(e) => {
+                job_free(i);
+                if e.0 == 4 {
+                    continue;
+                }
+                return 0;
+            }
+        }
+    }
+}
+
+fn job_fg(words: &[&[u8]]) -> i32 {
+    jobs_poll();
+    let Some(i) = job_pick(words) else {
+        out(b"dashell: fg: no such job\n");
+        return 1;
+    };
+    let j = job_read(i);
+    if j.state == JS_STOP {
+        let _ = signal::kill(j.pid, signal::SIGCONT);
+    }
+    out(job_cmd_slice(i));
+    out(b"\n");
+    job_wait(i)
+}
+
+fn job_bg(words: &[&[u8]]) -> i32 {
+    jobs_poll();
+    let Some(i) = job_pick(words) else {
+        out(b"dashell: bg: no such job\n");
+        return 1;
+    };
+    if job_read(i).state != JS_STOP {
+        return 0;
+    }
+    let pid = job_read(i).pid;
+    let _ = signal::kill(pid, signal::SIGCONT);
+    job_set_state(i, JS_RUN);
+    out(job_cmd_slice(i));
+    out(b" &\n");
+    0
 }
 
 fn words_of<'a>(t: &'a Toks, st: &Stage, tb: &'a [u8]) -> [&'a [u8]; WORDS_MAX] {
@@ -840,6 +1262,7 @@ fn child_reset_signals() {
     let dfl = SigAction::dfl();
     unsafe { signal::sigaction(signal::SIGINT, &dfl, None) }.ok();
     unsafe { signal::sigaction(signal::SIGQUIT, &dfl, None) }.ok();
+    unsafe { signal::sigaction(signal::SIGTSTP, &dfl, None) }.ok();
 }
 
 fn run_stage(t: &Toks, st: &Stage, env: &mut Env, tb: &[u8]) -> i32 {
@@ -856,19 +1279,19 @@ fn run_stage(t: &Toks, st: &Stage, env: &mut Env, tb: &[u8]) -> i32 {
     exec_external(t, st, env, tb, &mut argbuf, &mut pathbuf)
 }
 
-fn run_command(t: &Toks, cmd: &Cmd, env: &mut Env, tb: &[u8]) -> i32 {
+fn run_command(t: &Toks, cmd: &Cmd, env: &mut Env, tb: &[u8], seg: &[u8]) -> i32 {
     let was_raw = RAW_ON.swap(false, Ordering::Relaxed);
     if was_raw {
         tty_apply_saved();
     }
-    let code = run_command_inner(t, cmd, env, tb);
+    let code = run_command_inner(t, cmd, env, tb, seg);
     if was_raw {
         tty_apply_raw();
     }
     code
 }
 
-fn run_command_inner(t: &Toks, cmd: &Cmd, env: &mut Env, tb: &[u8]) -> i32 {
+fn run_command_inner(t: &Toks, cmd: &Cmd, env: &mut Env, tb: &[u8], seg: &[u8]) -> i32 {
     if cmd.n == 0 {
         return 0;
     }
@@ -962,8 +1385,24 @@ fn run_command_inner(t: &Toks, cmd: &Cmd, env: &mut Env, tb: &[u8]) -> i32 {
         let mut j = 0;
         while j < npids {
             loop {
-                match process::wait4(pids[j], 0) {
+                match process::wait4(pids[j], WUNTRACED | WCONTINUED) {
                     Ok((_, st)) => {
+                        if st == 0xffff {
+                            continue;
+                        }
+                        if st & 0xff == 0x7f {
+                            let jid = job_add(pids[j], seg);
+                            if jid > 0 {
+                                let i = job_by_jid(jid).unwrap_or(0);
+                                job_set_state(i, JS_STOP);
+                                out(b"[");
+                                write_num(jid as u64);
+                                out(b"]  Stopped  ");
+                                out(job_cmd_slice(i));
+                                out(b"\n");
+                            }
+                            return 128 + ((st >> 8) & 0x7f);
+                        }
                         if j + 1 == npids {
                             code = status_code(st);
                         }
@@ -978,9 +1417,18 @@ fn run_command_inner(t: &Toks, cmd: &Cmd, env: &mut Env, tb: &[u8]) -> i32 {
         return code;
     }
     if npids > 0 {
+        let last = pids[npids - 1];
+        let jid = job_add(last, seg);
         out(b"[");
-        write_num(pids[npids - 1] as u64);
-        out(b"]\n");
+        if jid > 0 {
+            write_num(jid as u64);
+            out(b"] ");
+        }
+        write_num(last as u64);
+        if jid == 0 {
+            out(b"]");
+        }
+        out(b"\n");
     }
     0
 }
@@ -1103,6 +1551,7 @@ fn run_line(line: &[u8], env: &mut Env, tb: &mut [u8]) {
         }
         return;
     }
+    jobs_poll();
     let mut start = 0usize;
     while start < line.len() {
         let end = seg_end(line, start);
@@ -1132,7 +1581,7 @@ fn run_segment(seg: &[u8], env: &mut Env, tb: &mut [u8]) {
                     return;
                 }
                 if run {
-                    let code = run_command(&t, &cmd, env, &tb[..tlen]);
+                    let code = run_command(&t, &cmd, env, &tb[..tlen], seg);
                     LAST_STATUS.store(code, Ordering::Relaxed);
                     last = code;
                     if hidx >= 0 && hd_state() == 2 {
@@ -1750,12 +2199,14 @@ fn tty_setup() {
     MAIN_PID.store(process::getpid(), Ordering::Relaxed);
     let _ = process::setsid();
     unsafe { termios::ioctl(io::Fd(0), termios::TIOCSCTTY, 0) }.ok();
+    let _ = termios::tcsetpgrp(io::Fd(0), process::getpid() as i32);
     if let Ok(t) = termios::tcgetattr(io::Fd(0)) {
         unsafe { addr_of_mut!(SAVED_T).write(Some(t)) };
         TTY_SAVED.store(true, Ordering::Relaxed);
         tty_apply_raw();
     }
     unsafe { signal::sigaction(signal::SIGINT, &SigAction::new(on_sigint, 0), None) }.ok();
+    unsafe { signal::sigaction(signal::SIGTSTP, &SigAction::ign(), None) }.ok();
 }
 
 fn tty_restore() {
@@ -1908,10 +2359,12 @@ fn rust_main() -> ! {
         shell_exit(code & 0xff)
     }
     let interactive = flag_i || (termios::isatty(io::Fd(0)) && termios::isatty(io::Fd(1)));
+    INTERACTIVE.store(interactive, Ordering::Relaxed);
     if interactive {
         tty_setup();
     }
     loop {
+        jobs_poll();
         if interactive {
             let ed = unsafe { &mut *addr_of_mut!(ED) };
             let n = match ed.read_line_interactive() {
