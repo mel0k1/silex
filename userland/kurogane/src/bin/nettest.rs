@@ -110,7 +110,7 @@ fn tcp_loopback() {
         Ok(p) => {
             let _ = io::close(pw);
             let s = net::socket(net::AF_INET as u32, net::SOCK_STREAM, 0).unwrap();
-            let sa = SockaddrIn::new(get_port(pr), net::loopback4());
+            let sa = SockaddrIn::new(get_port(pr), 0);
             let (p2, l2) = sa_bytes(&sa);
             net::connect(s, p2, l2).unwrap();
             ck(net::send(s, b"ping-kuro", 0).unwrap() == 9);
@@ -150,7 +150,7 @@ fn udp_loopback() {
         Ok(p) => {
             let _ = io::close(pw);
             let s = net::socket(net::AF_INET as u32, net::SOCK_DGRAM, 0).unwrap();
-            let sa = SockaddrIn::new(get_port(pr), net::loopback4());
+            let sa = SockaddrIn::new(get_port(pr), 0);
             let (p2, l2) = sa_bytes(&sa);
             ck(net::sendto(s, b"udp-ping", 0, p2, l2).unwrap() == 8);
             let mut buf = [0u8; 32];
