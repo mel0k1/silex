@@ -5,6 +5,9 @@ cd "$(dirname "$0")/.."
 root=$(pwd)
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 mode=${1:---test}
+if [[ -n ${BOOTTRACE:-} ]]; then
+    set -x
+fi
 case "$mode" in
     --test|--shell|--shell-test) ;;
     *) echo "Usage: $0 [--test|--shell|--shell-test]" >&2; exit 2 ;;
