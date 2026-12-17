@@ -5,7 +5,7 @@
 ## Точка старта
 
 - Ядро (около 64 тысяч строк): ext4 с jbd2, NVMe с write-fence, USB xHCI/HID/MSC/UVC, звук, сеть virtio-net и igc поверх smoltcp, DHCP, DRM, NVIDIA OpenRM, SMP, seccomp, namespaces, kexec, vDSO.
-- Юзерленд (около 5 тысяч строк): kurogane, dashell, apis, aetheris.
+- Юзерленд (около 7 тысяч строк): kurogane, dashell, apis, aetheris.
 - CI: сборка ядра и загрузчика, smoke юзерленда на хосте, boot smoke и pivot-root smoke в QEMU.
 - Бенчмарки против Linux в bench/userland-gauntlet.
 - Ядро собирает себя в госте QEMU, scripts/selfhost.sh.
@@ -13,9 +13,9 @@
 
 ## Веха 1. Паритет юзерленда
 
-- dashell: операторы && и ||, heredoc, встроенные test и [, jobs, fg и bg.
-- apis: ln, chmod, date, sleep, sort, uniq, df, du, find, xargs, kill.
-- kurogane: mmap и brk, munmap, poll и select, флаги у pipe2.
+- dashell: операторы && и || и heredoc сделаны, остались встроенные test и [, jobs, fg и bg.
+- apis: ln, chmod, date, sleep, sort, uniq, df, du, find, xargs и kill сделаны, каждый со smoke-строкой в CI.
+- kurogane: mmap и brk, munmap, poll и select, флаги у pipe2; попутно добавились link, symlink, readlink, chmod, statfs и kill.
 - Готовность: новые функции прикрыты хост-тестами, сцены scripts/silex-boot.sh растут вместе с кодом.
 
 ## Веха 2. Сеть в юзерленде

@@ -41,12 +41,12 @@ cp "$DASHELL" "$ROOT_SRC/bin/dashell"
 cp "$APIS" "$ROOT_SRC/bin/apis"
 chmod 755 "$ROOT_SRC/init2" "$ROOT_SRC/bin/dashell" "$ROOT_SRC/bin/apis"
 ln -s dashell "$ROOT_SRC/bin/sh"
-for a in cat ls ps echo env wc head tail grep mkdir touch rm cp mv sync free uptime poweroff reboot; do
+for a in cat ls ps echo env wc head tail grep mkdir touch rm cp mv sync free uptime poweroff reboot ln chmod date sleep sort uniq df du find xargs kill; do
     ln -s apis "$ROOT_SRC/bin/$a"
 done
 printf 'silex\n' > "$ROOT_SRC/etc/hostname"
 printf 'PIVOT_EXT4_ROOT_OK=1\n' > "$ROOT_SRC/rootfs.marker"
-printf 'echo SCRIPT_APIS_OK\napis echo SCRIPT_FROM_DISK_OK\n' > "$ROOT_SRC/etc/smoke.sh"
+printf 'echo SCRIPT_APIS_OK\napis echo SCRIPT_FROM_DISK_OK\ntrue && echo SCRIPT_AND_OK\ncat << EOF\nSCRIPT_HD_OK\nEOF\ncat << EOF | wc -l\np\nq\nEOF\napis find /etc -name smoke.sh\napis sort /etc/hostname\nfalse || echo SCRIPT_OR_OK\n' > "$ROOT_SRC/etc/smoke.sh"
 chmod 755 "$ROOT_SRC/etc/smoke.sh"
 
 DISK_IMG="$DIR/pivot-disk.img"
@@ -91,4 +91,10 @@ grep -q 'SCRIPT_APIS_OK' "$LOG" || { echo "FAIL: dashell script mode from disk" 
 grep -q 'SCRIPT_FROM_DISK_OK' "$LOG" || { echo "FAIL: apis inside dashell script from disk" >&2; exit 1; }
 [ "$(grep -c 'PIVOT_EXT4_ROOT_OK=1' "$LOG")" -ge 2 ] || { echo "FAIL: apis cp+cat from disk root" >&2; exit 1; }
 grep -q 'ENOENT' "$LOG" || { echo "FAIL: apis rm left files behind" >&2; exit 1; }
+grep -q 'SCRIPT_AND_OK' "$LOG" || { echo "FAIL: dashell && from disk script" >&2; exit 1; }
+grep -q 'SCRIPT_HD_OK' "$LOG" || { echo "FAIL: dashell heredoc from disk script" >&2; exit 1; }
+grep -q '^2$' "$LOG" || { echo "FAIL: heredoc pipe wc from disk script" >&2; exit 1; }
+grep -q '^/etc/smoke.sh$' "$LOG" || { echo "FAIL: apis find from disk" >&2; exit 1; }
+grep -q '^silex$' "$LOG" || { echo "FAIL: apis sort from disk" >&2; exit 1; }
+grep -q 'SCRIPT_OR_OK' "$LOG" || { echo "FAIL: dashell || from disk script" >&2; exit 1; }
 echo "PASS: pivot_root into ext4 NVMe rootfs, dashell and apis served from disk, no busybox"
