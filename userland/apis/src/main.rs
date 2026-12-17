@@ -670,6 +670,241 @@ fn nc_pump(c: io::Fd) -> i32 {
     rc
 }
 
+fn find_content_length(h: &[u8]) -> Option<usize> {
+    let key = b"content-length:";
+    let mut i = 0;
+    while i + key.len() <= h.len() {
+        let mut m = true;
+        for (j, &c) in key.iter().enumerate() {
+            if h[i + j].to_ascii_lowercase() != c {
+                m = false;
+                break;
+            }
+        }
+        if m {
+            let mut v: usize = 0;
+            let mut k = i + key.len();
+            while k < h.len() && (h[k] == b' ' || h[k] == b'\t') {
+                k += 1;
+            }
+            while k < h.len() && h[k].is_ascii_digit() {
+                v = v.saturating_mul(10).saturating_add((h[k] - b'0') as usize);
+                k += 1;
+            }
+            return Some(v);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_double_crlf(h: &[u8]) -> Option<usize> {
+    if h.len() < 4 {
+        return None;
+    }
+    (0..=h.len() - 4).find(|&i| &h[i..i + 4] == b"\r\n\r\n")
+}
+
+/// wget: HTTP/1.0 GET over the netcat socket stack, body to a file.
+/// `wget [-O path] http://host[:port]/path`
+fn wget_cmd(args: &Args, first: usize) -> i32 {
+    let mut url: &[u8] = b"";
+    let mut outfile: &[u8] = b"";
+    let mut k = first;
+    while k < args.argc() {
+        if let Some(a) = unsafe { args.arg(k) } {
+            if eq(a, b"-O") {
+                if let Some(v) = unsafe { args.arg(k + 1) } {
+                    outfile = v;
+                    k += 1;
+                }
+            } else if !a.is_empty() && a[0] != b'-' {
+                url = a;
+            }
+        }
+        k += 1;
+    }
+    if url.len() < 8 || &url[..7] != b"http://" {
+        err_out(b"apis: wget: usage: wget [-O path] http://host[:port]/path\n");
+        return 2;
+    }
+    let rest = &url[7..];
+    let (hostport, path) = match rest.iter().position(|&c| c == b'/') {
+        Some(p) => (&rest[..p], &rest[p..]),
+        None => (rest, &b"/"[..]),
+    };
+    let (host_tok, port) = match hostport.iter().position(|&c| c == b':') {
+        Some(p) => (&hostport[..p], parse_num(&hostport[p + 1..]) as u16),
+        None => (hostport, 80),
+    };
+    if port == 0 || host_tok.is_empty() {
+        err_out(b"apis: wget: bad url\n");
+        return 2;
+    }
+    let addr = match net::inet_pton4(host_tok) {
+        Some(a) => a,
+        None => match dns::resolve4(host_tok) {
+            Some(a) => a,
+            None => {
+                err_out(b"apis: wget: bad host\n");
+                return 2;
+            }
+        },
+    };
+    let out: &[u8] = if outfile.is_empty() {
+        match path.iter().rposition(|&c| c == b'/') {
+            Some(p) if p + 1 < path.len() => &path[p + 1..],
+            _ => b"index.html",
+        }
+    } else {
+        outfile
+    };
+    let s = match net::socket(net::AF_INET as u32, net::SOCK_STREAM, 0) {
+        Ok(f) => f,
+        Err(e) => {
+            err_msg(b"wget", b"socket\0", e);
+            return 1;
+        }
+    };
+    let sa = SockaddrIn::new(net::htons(port), addr.to_be());
+    let (p, l) = (
+        &sa as *const SockaddrIn as *const net::Sockaddr,
+        net::Sockaddr::IN_LEN,
+    );
+    if net::connect(s, p, l).is_err() {
+        err_out(b"apis: wget: connect failed\n");
+        let _ = io::close(s);
+        return 1;
+    }
+    let mut req = [0u8; 512];
+    let mut rn = 0usize;
+    for part in [
+        &b"GET "[..],
+        path,
+        &b" HTTP/1.0\r\nHost: "[..],
+        hostport,
+        &b"\r\nUser-Agent: silex-wget\r\n\r\n"[..],
+    ] {
+        if rn + part.len() > req.len() {
+            err_out(b"apis: wget: url too long\n");
+            let _ = io::close(s);
+            return 2;
+        }
+        req[rn..rn + part.len()].copy_from_slice(part);
+        rn += part.len();
+    }
+    if net::send(s, &req[..rn], 0).is_err() {
+        err_out(b"apis: wget: send failed\n");
+        let _ = io::close(s);
+        return 1;
+    }
+    let mut hdr = [0u8; 2048];
+    let mut hn = 0usize;
+    let body_start;
+    let mut eof = false;
+    loop {
+        let mut pfd = [PollFd {
+            fd: s.0,
+            events: net::POLLIN,
+            revents: 0,
+        }];
+        match net::poll(&mut pfd, 5000) {
+            Ok(0) | Err(_) => {
+                err_out(b"apis: wget: response timeout\n");
+                let _ = io::close(s);
+                return 1;
+            }
+            Ok(_) => {}
+        }
+        let mut buf = [0u8; 4096];
+        let got = match net::recv(s, &mut buf, 0) {
+            Ok(0) => {
+                eof = true;
+                0
+            }
+            Ok(n) => n,
+            Err(e) if e.0 == 4 || e.0 == 11 => continue,
+            Err(_) => {
+                err_out(b"apis: wget: recv failed\n");
+                let _ = io::close(s);
+                return 1;
+            }
+        };
+        if got > 0 {
+            if hn + got > hdr.len() {
+                err_out(b"apis: wget: header too large\n");
+                let _ = io::close(s);
+                return 1;
+            }
+            hdr[hn..hn + got].copy_from_slice(&buf[..got]);
+            hn += got;
+            if let Some(i) = find_double_crlf(&hdr[..hn]) {
+                body_start = i + 4;
+                break;
+            }
+        }
+        if eof {
+            err_out(b"apis: wget: no response header\n");
+            let _ = io::close(s);
+            return 1;
+        }
+    }
+    if hn < 12 || &hdr[9..12] != b"200" {
+        err_out(b"apis: wget: HTTP status not 200\n");
+        let _ = io::close(s);
+        return 1;
+    }
+    let cl = find_content_length(&hdr[..body_start]);
+    let fd = match io::open(out, io::O_WRONLY | io::O_CREAT | io::O_TRUNC, 0o644) {
+        Ok(f) => f,
+        Err(e) => {
+            err_msg(b"wget", out, e);
+            let _ = io::close(s);
+            return 1;
+        }
+    };
+    let mut total = hn - body_start;
+    let mut ok = io::write(fd, &hdr[body_start..hn]).is_ok();
+    while ok {
+        if let Some(len) = cl {
+            if total >= len {
+                break;
+            }
+        }
+        if eof {
+            break;
+        }
+        let mut buf = [0u8; 4096];
+        match net::recv(s, &mut buf, 0) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                ok = io::write(fd, &buf[..n]).is_ok();
+            }
+            Err(e) if e.0 == 4 || e.0 == 11 => continue,
+            Err(_) => {
+                ok = false;
+            }
+        }
+    }
+    let _ = io::close(fd);
+    let _ = io::close(s);
+    if !ok {
+        err_out(b"apis: wget: write failed\n");
+        return 1;
+    }
+    if let Some(len) = cl {
+        if total < len {
+            err_out(b"apis: wget: body truncated\n");
+            return 1;
+        }
+    }
+    let _ = io::write(io::STDOUT, b"wget: saved ");
+    let _ = io::write(io::STDOUT, out);
+    let _ = io::write(io::STDOUT, b"\n");
+    0
+}
+
 fn netcat_cmd(args: &Args, first: usize) -> i32 {
     let mut listen = false;
     let mut toks: [&'static [u8]; 3] = [&[]; 3];
@@ -3441,6 +3676,8 @@ fn rust_main() -> i32 {
         mv(&args, first)
     } else if eq(name, b"netcat") {
         netcat_cmd(&args, first)
+    } else if eq(name, b"wget") {
+        wget_cmd(&args, first)
     } else if eq(name, b"pidof") {
         pidof_cmd(&args, first)
     } else if eq(name, b"ps") {
