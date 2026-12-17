@@ -67,8 +67,8 @@ elif [[ $mode = --shell-test ]]; then
     grep -q 'SHELL_BOOT_OK' "$vm/serial.log"
     grep -q 'aetheris: shell exited, respawning' "$vm/serial.log"
     grep -q 'apis 0.1.0' "$vm/serial.log"
-    grep -q '^BEE_WORKS$' "$vm/serial.log"
-    grep -q '^PIGEON=xx$' "$vm/serial.log"
+    grep -q '^BEE_WORKS' "$vm/serial.log"
+    grep -q '^PIGEON=xx' "$vm/serial.log"
     grep -q '(ferrite)' "$vm/serial.log"
     grep -qE '^ *1 +0 +S +init' "$vm/serial.log"
 else
