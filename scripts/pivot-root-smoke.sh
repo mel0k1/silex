@@ -41,7 +41,7 @@ cp "$DASHELL" "$ROOT_SRC/bin/dashell"
 cp "$APIS" "$ROOT_SRC/bin/apis"
 chmod 755 "$ROOT_SRC/init2" "$ROOT_SRC/bin/dashell" "$ROOT_SRC/bin/apis"
 ln -s dashell "$ROOT_SRC/bin/sh"
-for a in cat ls ps echo env wc head tail grep mkdir touch rm cp mv sync free uptime poweroff reboot ln chmod date sleep sort uniq df du find xargs kill; do
+for a in cat ls ps echo env wc head tail grep mkdir touch rm cp mv sync free uptime true false poweroff reboot ln chmod date sleep sort uniq df du find xargs kill; do
     ln -s apis "$ROOT_SRC/bin/$a"
 done
 printf 'silex\n' > "$ROOT_SRC/etc/hostname"

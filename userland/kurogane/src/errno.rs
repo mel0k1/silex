@@ -6,6 +6,7 @@ impl Errno {
         match self.0 {
             1 => "EPERM",
             2 => "ENOENT",
+            3 => "ESRCH",
             4 => "EINTR",
             5 => "EIO",
             9 => "EBADF",
