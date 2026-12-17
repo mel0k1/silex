@@ -50,6 +50,15 @@ static mut ED: Editor = Editor::new();
 static mut PATHS_BUF: [u8; 512] = [0; 512];
 static mut PATHS_OFF: [u32; 16] = [0; 16];
 static mut PATHS_LEN: [u16; 16] = [0; 16];
+const HD_DELIM_MAX: usize = 64;
+const HD_BODY_MAX: usize = 4096;
+static mut HD_STATE: u8 = 0;
+static mut HD_DELIM: [u8; HD_DELIM_MAX] = [0; HD_DELIM_MAX];
+static mut HD_DLEN: usize = 0;
+static mut HD_BODY: [u8; HD_BODY_MAX] = [0; HD_BODY_MAX];
+static mut HD_BLEN: usize = 0;
+static mut HD_SEG: [u8; LINE_MAX] = [0; LINE_MAX];
+static mut HD_SLEN: usize = 0;
 static mut PATHS_N: usize = 0;
 
 #[panic_handler]
@@ -93,6 +102,9 @@ enum K {
     GtGt,
     Semi,
     Amp,
+    AndAnd,
+    OrOr,
+    Hd,
 }
 
 struct Toks {
@@ -219,20 +231,35 @@ fn tokenize(line: &[u8], tb: &mut [u8], env: &Env) -> Toks {
                 }
             }
             b'|' => {
-                t.push_op(K::Pipe, tb);
-                i += 1;
+                if i + 1 < line.len() && line[i + 1] == b'|' {
+                    t.push_op(K::OrOr, tb);
+                    i += 2;
+                } else {
+                    t.push_op(K::Pipe, tb);
+                    i += 1;
+                }
             }
             b'<' => {
-                t.push_op(K::Lt, tb);
-                i += 1;
+                if i + 1 < line.len() && line[i + 1] == b'<' {
+                    t.push_op(K::Hd, tb);
+                    i += 2;
+                } else {
+                    t.push_op(K::Lt, tb);
+                    i += 1;
+                }
             }
             b';' => {
                 t.push_op(K::Semi, tb);
                 i += 1;
             }
             b'&' => {
-                t.push_op(K::Amp, tb);
-                i += 1;
+                if i + 1 < line.len() && line[i + 1] == b'&' {
+                    t.push_op(K::AndAnd, tb);
+                    i += 2;
+                } else {
+                    t.push_op(K::Amp, tb);
+                    i += 1;
+                }
             }
             b'>' => {
                 if i + 1 < line.len() && line[i + 1] == b'>' {
@@ -307,6 +334,7 @@ struct Stage {
     rout: i16,
     rerr: i16,
     append: bool,
+    hd: i16,
 }
 
 impl Stage {
@@ -318,14 +346,23 @@ impl Stage {
             rout: -1,
             rerr: -1,
             append: false,
+            hd: -1,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Seq,
+    And,
+    Or,
 }
 
 struct Cmd {
     st: [Stage; STAGE_MAX],
     n: usize,
     bg: bool,
+    op: Op,
 }
 
 impl Cmd {
@@ -334,6 +371,7 @@ impl Cmd {
             st: [Stage::new(); STAGE_MAX],
             n: 0,
             bg: false,
+            op: Op::Seq,
         }
     }
 }
@@ -391,6 +429,24 @@ fn parse_command(t: &Toks, pos: &mut usize) -> Result<Option<Cmd>, ()> {
                 *pos += 1;
                 break;
             }
+            K::AndAnd => {
+                cmd.op = Op::And;
+                *pos += 1;
+                break;
+            }
+            K::OrOr => {
+                cmd.op = Op::Or;
+                *pos += 1;
+                break;
+            }
+            K::Hd => {
+                if *pos + 1 >= t.n || t.k[*pos + 1] != K::Word {
+                    return Err(());
+                }
+                cur.hd = (*pos + 1) as i16;
+                cmd.st[cmd.n] = cur;
+                *pos += 2;
+            }
             K::Amp => {
                 cmd.bg = true;
                 *pos += 1;
@@ -398,7 +454,7 @@ fn parse_command(t: &Toks, pos: &mut usize) -> Result<Option<Cmd>, ()> {
             }
         }
     }
-    if cur.words > 0 || cur.rin >= 0 || cur.rout >= 0 || cur.rerr >= 0 {
+    if cur.words > 0 || cur.rin >= 0 || cur.rout >= 0 || cur.rerr >= 0 || cur.hd >= 0 {
         cmd.n += 1;
     }
     if cmd.n == 0 {
@@ -822,6 +878,7 @@ fn run_command_inner(t: &Toks, cmd: &Cmd, env: &mut Env, tb: &[u8]) -> i32 {
         && cmd.st[0].rin < 0
         && cmd.st[0].rout < 0
         && cmd.st[0].rerr < 0
+        && cmd.st[0].hd < 0
         && is_builtin(first_name)
     {
         let words = words_of(t, &cmd.st[0], tb);
@@ -846,6 +903,17 @@ fn run_command_inner(t: &Toks, cmd: &Cmd, env: &mut Env, tb: &[u8]) -> i32 {
                 if let Some((_, w)) = next {
                     let _ = io::dup2(w, io::Fd(1));
                     let _ = io::close(w);
+                }
+                if cmd.st[i].hd >= 0 {
+                    if let Ok((r, w)) = io::pipe() {
+                        let bl = unsafe { addr_of!(HD_BLEN).read() };
+                        let body =
+                            unsafe { core::slice::from_raw_parts(addr_of!(HD_BODY) as *const u8, bl) };
+                        let _ = io::write(w, body);
+                        let _ = io::close(w);
+                        let _ = io::dup2(r, io::Fd(0));
+                        let _ = io::close(r);
+                    }
                 }
                 if !apply_redirects(t, &cmd.st[i], tb) {
                     process::exit(1)
@@ -937,7 +1005,14 @@ fn seg_end(line: &[u8], start: usize) -> usize {
             match c {
                 b'\'' => sq = true,
                 b'"' => dq = true,
-                b';' | b'&' | b'\n' => return i,
+                b';' | b'\n' => return i,
+                b'&' => {
+                    if i + 1 < line.len() && line[i + 1] == b'&' {
+                        i += 2;
+                        continue;
+                    }
+                    return i;
+                }
                 _ => {}
             }
         }
@@ -946,7 +1021,88 @@ fn seg_end(line: &[u8], start: usize) -> usize {
     line.len()
 }
 
+fn hd_state() -> u8 {
+    unsafe { addr_of!(HD_STATE).read() }
+}
+
+fn hd_clear() {
+    unsafe {
+        addr_of_mut!(HD_STATE).write(0);
+        addr_of_mut!(HD_DLEN).write(0);
+        addr_of_mut!(HD_BLEN).write(0);
+        addr_of_mut!(HD_SLEN).write(0);
+    }
+}
+
+fn hd_begin(delim: &[u8], seg: &[u8]) {
+    let dl = delim.len().min(HD_DELIM_MAX);
+    let sl = seg.len().min(LINE_MAX);
+    unsafe {
+        core::ptr::copy_nonoverlapping(delim.as_ptr(), addr_of!(HD_DELIM) as *mut u8, dl);
+        core::ptr::copy_nonoverlapping(seg.as_ptr(), addr_of!(HD_SEG) as *mut u8, sl);
+        addr_of_mut!(HD_DLEN).write(dl);
+        addr_of_mut!(HD_SLEN).write(sl);
+        addr_of_mut!(HD_BLEN).write(0);
+        addr_of_mut!(HD_STATE).write(1);
+    }
+}
+
+fn hd_append(line: &[u8]) {
+    unsafe {
+        let bl = addr_of!(HD_BLEN).read();
+        if bl + line.len() + 1 > HD_BODY_MAX {
+            return;
+        }
+        core::ptr::copy_nonoverlapping(
+            line.as_ptr(),
+            (addr_of!(HD_BODY) as *mut u8).add(bl),
+            line.len(),
+        );
+        (addr_of!(HD_BODY) as *mut u8).add(bl + line.len()).write(b'\n');
+        addr_of_mut!(HD_BLEN).write(bl + line.len() + 1);
+    }
+}
+
+fn hd_delim_matches(line: &[u8]) -> bool {
+    let dl = unsafe { addr_of!(HD_DLEN).read() };
+    if line.len() != dl {
+        return false;
+    }
+    let delim = unsafe { core::slice::from_raw_parts(addr_of!(HD_DELIM) as *const u8, dl) };
+    line == delim
+}
+
+fn cmd_hd(cmd: &Cmd) -> i16 {
+    let mut i = 0;
+    while i < cmd.n {
+        if cmd.st[i].hd >= 0 {
+            return cmd.st[i].hd;
+        }
+        i += 1;
+    }
+    -1
+}
+
 fn run_line(line: &[u8], env: &mut Env, tb: &mut [u8]) {
+    if hd_state() == 1 {
+        if hd_delim_matches(line) {
+            unsafe {
+                addr_of_mut!(HD_STATE).write(2);
+            }
+            let sl = unsafe { addr_of!(HD_SLEN).read() };
+            let mut seg = [0u8; LINE_MAX];
+            unsafe {
+                core::ptr::copy_nonoverlapping(addr_of!(HD_SEG) as *const u8, seg.as_mut_ptr(), sl);
+            }
+            run_line(&seg[..sl], env, tb);
+            if hd_state() == 2 {
+                hd_clear();
+            }
+        } else {
+            hd_append(line);
+        }
+        return;
+    }
     let mut start = 0usize;
     while start < line.len() {
         let end = seg_end(line, start);
@@ -955,24 +1111,47 @@ fn run_line(line: &[u8], env: &mut Env, tb: &mut [u8]) {
             stop += 1;
         }
         if stop > start {
-            let t = tokenize(&line[start..stop], tb, env);
-            let tlen = t.tb_len;
-            let mut pos = 0usize;
-            while pos < t.n {
-                match parse_command(&t, &mut pos) {
-                    Ok(Some(cmd)) => {
-                        let code = run_command(&t, &cmd, env, &tb[..tlen]);
-                        LAST_STATUS.store(code, Ordering::Relaxed);
-                    }
-                    Ok(None) => {}
-                    Err(()) => {
-                        out(b"dashell: syntax error\n");
-                        LAST_STATUS.store(2, Ordering::Relaxed);
-                    }
-                }
-            }
+            run_segment(&line[start..stop], env, tb);
         }
         start = end + 1;
+    }
+}
+
+fn run_segment(seg: &[u8], env: &mut Env, tb: &mut [u8]) {
+    let t = tokenize(seg, tb, env);
+    let tlen = t.tb_len;
+    let mut pos = 0usize;
+    let mut run = true;
+    let mut last = 0i32;
+    while pos < t.n {
+        match parse_command(&t, &mut pos) {
+            Ok(Some(cmd)) => {
+                let hidx = cmd_hd(&cmd);
+                if hidx >= 0 && hd_state() == 0 {
+                    hd_begin(t.word(hidx as usize, &tb[..tlen]), seg);
+                    return;
+                }
+                if run {
+                    let code = run_command(&t, &cmd, env, &tb[..tlen]);
+                    LAST_STATUS.store(code, Ordering::Relaxed);
+                    last = code;
+                    if hidx >= 0 && hd_state() == 2 {
+                        hd_clear();
+                    }
+                }
+                run = match cmd.op {
+                    Op::Seq => true,
+                    Op::And => last == 0,
+                    Op::Or => last != 0,
+                };
+            }
+            Ok(None) => {}
+            Err(()) => {
+                out(b"dashell: syntax error\n");
+                LAST_STATUS.store(2, Ordering::Relaxed);
+                break;
+            }
+        }
     }
 }
 
@@ -1132,7 +1311,11 @@ impl Editor {
 
     fn draw(&self) {
         out(b"\r");
-        out(b"$ ");
+        if hd_state() != 0 {
+            out(b"> ");
+        } else {
+            out(b"$ ");
+        }
         out(&self.buf[..self.len]);
         out(b"\x1b[K");
         let mut back = self.len - self.cur;
@@ -1196,7 +1379,11 @@ impl Editor {
         self.len = 0;
         self.cur = 0;
         out(b"\r");
-        out(b"$ ");
+        if hd_state() != 0 {
+            out(b"> ");
+        } else {
+            out(b"$ ");
+        }
         out(b"\x1b[K");
     }
 
@@ -1701,7 +1888,7 @@ fn rust_main() -> ! {
         let a = unsafe { args.arg(i) }.unwrap_or(b"");
         if a == b"-c" {
             let cmd = unsafe { args.arg(i + 1) }.unwrap_or(b"");
-            run_line(cmd, &mut env, &mut tb);
+            run_buf(cmd, &mut env, &mut tb);
             let code = LAST_STATUS.load(Ordering::Relaxed);
             shell_exit(code & 0xff)
         }
@@ -1740,6 +1927,33 @@ fn rust_main() -> ! {
                 }
             }
         }
+    }
+}
+
+fn run_buf(data: &[u8], env: &mut Env, tb: &mut [u8]) {
+    let mut pending = [0u8; LINE_MAX];
+    let mut plen = 0usize;
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        i += 1;
+        if b == b'\n' {
+            run_line(&pending[..plen], env, tb);
+            plen = 0;
+            continue;
+        }
+        if b == b'\r' {
+            continue;
+        }
+        if plen >= pending.len() {
+            run_line(&pending[..plen], env, tb);
+            plen = 0;
+        }
+        pending[plen] = b;
+        plen += 1;
+    }
+    if plen > 0 {
+        run_line(&pending[..plen], env, tb);
     }
 }
 
