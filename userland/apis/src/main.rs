@@ -5,11 +5,12 @@ use core::arch::global_asm;
 use core::panic::PanicInfo;
 use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use kurogane::dns;
 use kurogane::env::Args;
 use kurogane::errno::Errno;
 use kurogane::fs;
 use kurogane::io::{self};
-use kurogane::net::{self, SockaddrIn};
+use kurogane::net::{self, PollFd, SockaddrIn};
 use kurogane::process;
 use kurogane::signal::{self, SigAction};
 use kurogane::stat::{self, Stat};
@@ -580,64 +581,93 @@ fn nc_send_all(fd: io::Fd, mut buf: &[u8]) -> bool {
     true
 }
 
-fn nc_rx(c: io::Fd) -> ! {
-    let mut buf = [0u8; 4096];
-    loop {
-        match net::recv(c, &mut buf, 0) {
-            Ok(0) => process::exit(0),
-            Ok(n) => {
-                if io::write(io::STDOUT, &buf[..n]).is_err() {
-                    process::exit(1);
-                }
-            }
-            Err(_) => process::exit(1),
-        }
-    }
-}
-
-fn nc_tx(c: io::Fd) {
-    let mut buf = [0u8; 4096];
-    loop {
-        match io::read(io::STDIN, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if !nc_send_all(c, &buf[..n]) {
-                    process::exit(1);
-                }
-            }
-            Err(e) if e.0 == 4 => continue,
-            Err(_) => process::exit(1),
-        }
-    }
-    let _ = net::shutdown(c, net::SHUT_WR);
-}
-
+/// Full-duplex pump on one connection, no fork: stdin -> socket, socket ->
+/// stdout, driven by poll. stdin EOF half-closes (SHUT_WR); socket EOF with
+/// stdin drained ends the loop.
 fn nc_pump(c: io::Fd) -> i32 {
     let ign = SigAction::ign();
     unsafe { signal::sigaction(signal::SIGPIPE, &ign, None) }.ok();
-    match unsafe { process::fork() } {
-        Ok(0) => nc_rx(c),
-        Ok(p) => {
-            nc_tx(c);
-            loop {
-                match process::wait4(p as i32, 0) {
-                    Ok((_, st)) => {
-                        return if process::signaled(st) {
-                            1
-                        } else {
-                            process::exit_code(st) & 0xff
-                        };
+    let mut buf = [0u8; 4096];
+    let mut stdin_open = true;
+    let mut conn_open = true;
+    let mut rc = 0;
+    while stdin_open || conn_open {
+        let mut pfds = [
+            PollFd {
+                fd: io::STDIN.0,
+                events: net::POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: c.0,
+                events: net::POLLIN,
+                revents: 0,
+            },
+        ];
+        let cidx = if stdin_open {
+            1
+        } else {
+            pfds[0] = pfds[1];
+            0
+        };
+        let nfd = if stdin_open { 2 } else { 1 };
+        match net::poll(&mut pfds[..nfd], -1) {
+            Ok(_) => {}
+            Err(e) if e.0 == 4 => continue,
+            Err(_) => {
+                rc = 1;
+                break;
+            }
+        }
+        if stdin_open && pfds[0].revents != 0 {
+            match io::read(io::STDIN, &mut buf) {
+                Ok(0) => {
+                    stdin_open = false;
+                    let _ = net::shutdown(c, net::SHUT_WR);
+                    if !conn_open {
+                        break;
                     }
-                    Err(e) if e.0 == 4 => continue,
-                    Err(_) => return 0,
+                }
+                Ok(n) => {
+                    if !nc_send_all(c, &buf[..n]) {
+                        rc = 1;
+                        break;
+                    }
+                }
+                Err(e) if e.0 == 4 || e.0 == 11 => continue,
+                Err(_) => {
+                    rc = 1;
+                    break;
                 }
             }
         }
-        Err(e) => {
-            err_msg(b"netcat", b"fork\0", e);
-            1
+        if pfds[cidx].revents != 0 {
+            match net::recv(c, &mut buf, 0) {
+                Ok(0) => {
+                    conn_open = false;
+                    if !stdin_open {
+                        break;
+                    }
+                }
+                Ok(n) => {
+                    if io::write(io::STDOUT, &buf[..n]).is_err() {
+                        rc = 1;
+                        break;
+                    }
+                }
+                Err(e) if e.0 == 4 || e.0 == 11 => continue,
+                Err(_) => {
+                    rc = 1;
+                    conn_open = false;
+                    if !stdin_open {
+                        break;
+                    }
+                }
+            }
         }
     }
+    let _ = io::close(c);
+    rc
 }
 
 fn netcat_cmd(args: &Args, first: usize) -> i32 {
@@ -680,10 +710,13 @@ fn netcat_cmd(args: &Args, first: usize) -> i32 {
     } else {
         match net::inet_pton4(host_tok) {
             Some(a) => a,
-            None => {
-                err_out(b"apis: netcat: bad host\n");
-                return 2;
-            }
+            None => match dns::resolve4(host_tok) {
+                Some(a) => a,
+                None => {
+                    err_out(b"apis: netcat: bad host\n");
+                    return 2;
+                }
+            },
         }
     };
     let s = match net::socket(net::AF_INET as u32, net::SOCK_STREAM, 0) {
@@ -694,7 +727,7 @@ fn netcat_cmd(args: &Args, first: usize) -> i32 {
         }
     };
     let c = if listen {
-        let sa = SockaddrIn::new(net::htons(port as u16), addr);
+        let sa = SockaddrIn::new(net::htons(port as u16), addr.to_be());
         if let Err(e) = net::bind(s, &sa as *const SockaddrIn as *const net::Sockaddr, net::Sockaddr::IN_LEN) {
             err_msg(b"netcat", b"bind\0", e);
             return 1;
@@ -714,7 +747,7 @@ fn netcat_cmd(args: &Args, first: usize) -> i32 {
             }
         }
     } else {
-        let sa = SockaddrIn::new(net::htons(port as u16), addr);
+        let sa = SockaddrIn::new(net::htons(port as u16), addr.to_be());
         if let Err(e) = net::connect(s, &sa as *const SockaddrIn as *const net::Sockaddr, net::Sockaddr::IN_LEN) {
             err_msg(b"netcat", b"connect\0", e);
             return 1;
