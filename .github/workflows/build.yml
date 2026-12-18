@@ -358,6 +358,27 @@ jobs:
       - name: netboot smoke
         run: TIMEOUT=240 scripts/silex-netboot.sh --test
 
+  boot-dns-shim:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-11
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            userland/aetheris -> target
+            userland/dashell -> target
+            userland/apis -> target
+      - name: install deps
+        run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 cpio busybox-static gcc
+      - name: dns shim smoke
+        run: TIMEOUT=300 scripts/dns-shim-smoke.sh --test
+
   boot-pivot:
     runs-on: ubuntu-latest
     steps:
