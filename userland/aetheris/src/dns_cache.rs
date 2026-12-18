@@ -1,8 +1,9 @@
-// DNS cache served by init: binds 127.0.0.1:53, answers A queries from a
-// fixed TTL-aware table, forwards misses to the DHCP upstreams from
+// DNS cache served by init: binds 127.0.0.1:53, answers A and AAAA queries
+// from a fixed TTL-aware table, caches negative replies (NXDOMAIN/NODATA,
+// RFC 2308 SOA-based TTL), forwards misses to the DHCP upstreams from
 // /proc/net/pnp (never to itself). Clients are kurogane::dns resolvers that
 // read /etc/resolv.conf -> nameserver 127.0.0.1.
-use kurogane::dns;
+use kurogane::dns::{self, Resp};
 use kurogane::io::{self};
 use kurogane::net::{self, Sockaddr, SockaddrIn};
 use kurogane::process;
@@ -14,13 +15,20 @@ const CACHE_SLOTS: usize = 16;
 const MAX_NAME: usize = 64;
 const MAX_Q: usize = MAX_NAME + 8;
 const BUF: usize = 512;
+const POS_TTL_MIN: u32 = 30;
+const POS_TTL_MAX: u32 = 86400;
+const NEG_TTL_MIN: u32 = 5;
+const NEG_TTL_MAX: u32 = 900;
 
 #[derive(Clone, Copy)]
 struct Entry {
     used: bool,
+    qtype: u16,
     name_len: usize,
     name: [u8; MAX_NAME],
-    ip: u32,
+    addr: [u8; 16],
+    neg: bool,
+    rcode: u8,
     expires: u64, // CLOCK_MONOTONIC seconds
 }
 
@@ -28,9 +36,12 @@ impl Entry {
     const fn zeroed() -> Entry {
         Entry {
             used: false,
+            qtype: 0,
             name_len: 0,
             name: [0; MAX_NAME],
-            ip: 0,
+            addr: [0; 16],
+            neg: false,
+            rcode: 0,
             expires: 0,
         }
     }
@@ -70,10 +81,17 @@ fn qname_of(buf: &[u8], out: &mut [u8; MAX_NAME]) -> Option<(usize, usize)> {
     }
 }
 
-/// Answer packet for one A record: pointer to the echoed question at
-/// offset 12, type A, class IN, remaining TTL, 4-byte address.
-fn reply(buf: &mut [u8; BUF], id: u16, q: &[u8], ip: u32, ttl: u32) -> Option<usize> {
-    if 12 + q.len() + 16 > BUF {
+/// Answer packet for one A or AAAA record: pointer to the echoed question at
+/// offset 12, record type, class IN, remaining TTL, variable address.
+fn reply_rr(
+    buf: &mut [u8; BUF],
+    id: u16,
+    q: &[u8],
+    qtype: u16,
+    addr: &[u8],
+    ttl: u32,
+) -> Option<usize> {
+    if 12 + q.len() + 12 + addr.len() > BUF {
         return None;
     }
     buf[0..2].copy_from_slice(&id.to_be_bytes());
@@ -86,20 +104,44 @@ fn reply(buf: &mut [u8; BUF], id: u16, q: &[u8], ip: u32, ttl: u32) -> Option<us
     let mut n = 12 + q.len();
     buf[n..n + 2].copy_from_slice(&0xC00Cu16.to_be_bytes());
     n += 2;
-    buf[n..n + 2].copy_from_slice(&1u16.to_be_bytes());
+    buf[n..n + 2].copy_from_slice(&qtype.to_be_bytes());
     buf[n + 2..n + 4].copy_from_slice(&1u16.to_be_bytes());
     n += 4;
     buf[n..n + 4].copy_from_slice(&ttl.to_be_bytes());
     n += 4;
-    buf[n..n + 2].copy_from_slice(&4u16.to_be_bytes());
+    buf[n..n + 2].copy_from_slice(&(addr.len() as u16).to_be_bytes());
     n += 2;
-    buf[n..n + 4].copy_from_slice(&ip.to_be_bytes());
-    Some(n + 4)
+    buf[n..n + addr.len()].copy_from_slice(addr);
+    Some(n + addr.len())
 }
 
-fn log(prefix: &[u8], name: &[u8]) {
+/// Reply with no answers: NODATA (rcode 0), NXDOMAIN (rcode 3), NOTIMP
+/// (rcode 4) for question types the cache does not handle.
+fn reply_rcode(buf: &mut [u8; BUF], id: u16, q: &[u8], rcode: u8) -> Option<usize> {
+    if 12 + q.len() > BUF {
+        return None;
+    }
+    buf[0..2].copy_from_slice(&id.to_be_bytes());
+    buf[2] = 0x84;
+    buf[3] = rcode & 0x0F;
+    buf[4..6].copy_from_slice(&1u16.to_be_bytes());
+    buf[6..12].fill(0);
+    buf[12..12 + q.len()].copy_from_slice(q);
+    Some(12 + q.len())
+}
+
+fn qtype_tag(qtype: u16) -> &'static [u8] {
+    if qtype == dns::TYPE_A {
+        b" a"
+    } else {
+        b" aaaa"
+    }
+}
+
+fn log(prefix: &[u8], name: &[u8], tag: &[u8]) {
     let _ = io::write(io::STDOUT, prefix);
     let _ = io::write(io::STDOUT, name);
+    let _ = io::write(io::STDOUT, tag);
     let _ = io::write(io::STDOUT, b"\n");
 }
 
@@ -145,23 +187,44 @@ pub fn run(port: u16, override_up: Option<(u32, u16)>) -> ! {
         };
         let mut name_buf = [0u8; MAX_NAME];
         let (name_len, qlen) = match qname_of(&buf[..n], &mut name_buf) {
-            Some(v) if v.1 <= n && v.1 - 12 <= MAX_Q => v,
+            Some(v) if v.0 > 0 && v.1 >= 16 && v.1 <= n && v.1 - 12 <= MAX_Q => v,
             _ => continue,
         };
+        let qtype = u16::from_be_bytes([buf[qlen - 4], buf[qlen - 3]]);
         let mut q = [0u8; MAX_Q];
         let ql = qlen - 12;
         q[..ql].copy_from_slice(&buf[12..qlen]);
         let name = &name_buf[..name_len];
         let id = u16::from_be_bytes([buf[0], buf[1]]);
+        let tag = qtype_tag(qtype);
+        if qtype != dns::TYPE_A && qtype != dns::TYPE_AAAA {
+            if let Some(rn) = reply_rcode(&mut buf, id, &q[..ql], 4) {
+                let dp = &from as *const Sockaddr;
+                let _ = net::sendto(s, &buf[..rn], 0, dp, fl);
+            }
+            continue;
+        }
         let mut hit = false;
         let now = now_s();
         for e in table.iter_mut() {
-            if e.used && e.name_len == name_len && e.name[..e.name_len] == *name {
+            if e.used && e.qtype == qtype && e.name_len == name_len && e.name[..e.name_len] == *name
+            {
                 if now < e.expires {
-                    if let Some(rn) = reply(&mut buf, id, &q[..ql], e.ip, (e.expires - now) as u32) {
+                    let left = (e.expires - now) as u32;
+                    let rn = if e.neg {
+                        reply_rcode(&mut buf, id, &q[..ql], e.rcode)
+                    } else if qtype == dns::TYPE_A {
+                        reply_rr(&mut buf, id, &q[..ql], qtype, &e.addr[..4], left)
+                    } else {
+                        reply_rr(&mut buf, id, &q[..ql], qtype, &e.addr, left)
+                    };
+                    if let Some(rn) = rn {
                         let dp = &from as *const Sockaddr;
                         let _ = net::sendto(s, &buf[..rn], 0, dp, fl);
                         hit = true;
+                        if e.neg {
+                            log(b"dnscache: neg-hit ", name, tag);
+                        }
                     }
                 } else {
                     e.used = false;
@@ -170,10 +233,10 @@ pub fn run(port: u16, override_up: Option<(u32, u16)>) -> ! {
             }
         }
         if hit {
-            log(b"dnscache: hit ", name);
+            log(b"dnscache: hit ", name, tag);
             continue;
         }
-        log(b"dnscache: miss ", name);
+        log(b"dnscache: miss ", name, tag);
         let mut ups = [0u32; 4];
         let ups_len;
         let up_port;
@@ -186,37 +249,68 @@ pub fn run(port: u16, override_up: Option<(u32, u16)>) -> ! {
             up_port = 53;
         }
         if ups_len == 0 {
-            log(b"dnscache: no-upstream ", name);
+            log(b"dnscache: no-upstream ", name, tag);
             continue;
         }
-        let mut found: Option<(u32, u32)> = None;
+        let mut resp = Resp::NoResp;
         for &up in &ups[..ups_len] {
-            if let Some((ip, ttl)) = dns::query4_ttl(name, up, up_port) {
-                found = Some((ip, ttl.max(30).min(86400)));
+            resp = dns::query_rr(name, qtype, up, up_port);
+            if matches!(resp, Resp::Pos(..) | Resp::Neg(..)) {
                 break;
             }
         }
-        let (ip, ttl) = match found {
-            Some(v) => v,
-            None => {
-                log(b"dnscache: upstream-fail ", name);
-                continue;
+        match resp {
+            Resp::Pos(addr, ttl) => {
+                let ttl = ttl.clamp(POS_TTL_MIN, POS_TTL_MAX);
+                let slot = &mut table[next];
+                next = (next + 1) % CACHE_SLOTS;
+                let mut nm = [0u8; MAX_NAME];
+                nm[..name_len].copy_from_slice(name);
+                *slot = Entry {
+                    used: true,
+                    qtype,
+                    name_len,
+                    name: nm,
+                    addr,
+                    neg: false,
+                    rcode: 0,
+                    expires: now_s() + ttl as u64,
+                };
+                let rn = if qtype == dns::TYPE_A {
+                    reply_rr(&mut buf, id, &q[..ql], qtype, &addr[..4], ttl)
+                } else {
+                    reply_rr(&mut buf, id, &q[..ql], qtype, &addr, ttl)
+                };
+                if let Some(rn) = rn {
+                    let dp = &from as *const Sockaddr;
+                    let _ = net::sendto(s, &buf[..rn], 0, dp, fl);
+                }
             }
-        };
-        let slot = &mut table[next];
-        next = (next + 1) % CACHE_SLOTS;
-        let mut nm = [0u8; MAX_NAME];
-        nm[..name_len].copy_from_slice(name);
-        *slot = Entry {
-            used: true,
-            name_len,
-            name: nm,
-            ip,
-            expires: now_s() + ttl as u64,
-        };
-        if let Some(rn) = reply(&mut buf, id, &q[..ql], ip, ttl) {
-            let dp = &from as *const Sockaddr;
-            let _ = net::sendto(s, &buf[..rn], 0, dp, fl);
+            Resp::Neg(rcode, ttl) => {
+                let ttl = ttl.clamp(NEG_TTL_MIN, NEG_TTL_MAX);
+                let slot = &mut table[next];
+                next = (next + 1) % CACHE_SLOTS;
+                let mut nm = [0u8; MAX_NAME];
+                nm[..name_len].copy_from_slice(name);
+                *slot = Entry {
+                    used: true,
+                    qtype,
+                    name_len,
+                    name: nm,
+                    addr: [0; 16],
+                    neg: true,
+                    rcode,
+                    expires: now_s() + ttl as u64,
+                };
+                log(b"dnscache: neg ", name, tag);
+                if let Some(rn) = reply_rcode(&mut buf, id, &q[..ql], rcode) {
+                    let dp = &from as *const Sockaddr;
+                    let _ = net::sendto(s, &buf[..rn], 0, dp, fl);
+                }
+            }
+            Resp::NoResp => {
+                log(b"dnscache: upstream-fail ", name, tag);
+            }
         }
     }
 }
