@@ -83,7 +83,7 @@ rc=0
     printf 'apis cat /tmp/c.html\n'
     sleep 3
     printf 'gai-test example.com\n'
-    sleep 4
+    sleep 8
     printf 'poweroff -f\n'
     sleep 3
 ) | timeout -k 2 "${TIMEOUT:-300}" qemu-system-x86_64 \
@@ -105,6 +105,12 @@ grep -q 'CURL2_RC=6' "$vm/serial.log" || { echo "GREPFAIL: control-fail"; gfail=
 grep -q 'CURL3_RC=0' "$vm/serial.log" || { echo "GREPFAIL: curl3"; gfail=1; }
 grep -q 'Example Domain' "$vm/serial.log" || { echo "GREPFAIL: body"; gfail=1; }
 grep -q 'GAI_OK' "$vm/serial.log" || { echo "GREPFAIL: gai"; gfail=1; }
+grep -q 'dnscache: miss example.com aaaa' "$vm/serial.log" || { echo "GREPFAIL: aaaa"; gfail=1; }
+grep -Eq 'GAI6_(OK|FAIL -2)' "$vm/serial.log" || { echo "GREPFAIL: gai6"; gfail=1; }
+grep -q 'NX1_RC=-2' "$vm/serial.log" || { echo "GREPFAIL: nx1"; gfail=1; }
+grep -q 'NX2_RC=-2' "$vm/serial.log" || { echo "GREPFAIL: nx2"; gfail=1; }
+grep -q 'dnscache: neg nx.example.com' "$vm/serial.log" || { echo "GREPFAIL: neg"; gfail=1; }
+grep -q 'dnscache: neg-hit nx.example.com' "$vm/serial.log" || { echo "GREPFAIL: neg-hit"; gfail=1; }
 echo "dns-shim greps gfail=$gfail"
 set -e
 if [[ $gfail != 0 ]]; then exit 9; fi
