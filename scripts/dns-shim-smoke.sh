@@ -24,6 +24,7 @@ DASHELL=userland/dashell/target/x86_64-unknown-none/release/dashell
 (cd userland/apis && cargo build --release)
 APIS=userland/apis/target/x86_64-unknown-none/release/apis
 
+mkdir -p build
 vm=$(mktemp -d build/dns-shim.XXXXXXXX)
 vm="$(readlink -f "$vm")"
 mkdir -p "$vm/root"/{bin,dev,etc,proc,sys,tmp,usr/bin,usr/lib,etc/ssl/certs}
