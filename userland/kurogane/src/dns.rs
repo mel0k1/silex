@@ -260,26 +260,28 @@ pub fn soa_neg_ttl(buf: &[u8; 512], qlen: usize) -> Option<u32> {
     None
 }
 
-/// Classify a reply for `qtype` into `Resp`.
-fn classify(buf: &[u8; 512], qlen: usize, qtype: u16) -> Resp {
-    if qlen < 12 {
+/// Classify a reply for `qtype` into `Resp`. `qend` is the offset just past
+/// the echoed question (the reply mirrors the query layout); `n` is the
+/// received length.
+fn classify(buf: &[u8; 512], qend: usize, n: usize, qtype: u16) -> Resp {
+    if n < 12 || qend < 12 || qend > n {
         return Resp::NoResp;
     }
     let rcode = buf[3] & 0x0F;
     let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
     if rcode == 3 {
-        let ttl = soa_neg_ttl(buf, qlen).unwrap_or(NEG_TTL_DEFAULT);
+        let ttl = soa_neg_ttl(buf, qend).unwrap_or(NEG_TTL_DEFAULT);
         return Resp::Neg(3, ttl);
     }
     if rcode != 0 {
         return Resp::NoResp;
     }
     if ancount > 0 {
-        if let Some(v) = parse_addr(buf, qlen, qtype) {
+        if let Some(v) = parse_addr(buf, qend, qtype) {
             return Resp::Pos(v.0, v.1);
         }
     }
-    let ttl = soa_neg_ttl(buf, qlen).unwrap_or(NEG_TTL_DEFAULT);
+    let ttl = soa_neg_ttl(buf, qend).unwrap_or(NEG_TTL_DEFAULT);
     Resp::Neg(0, ttl)
 }
 
@@ -329,7 +331,7 @@ fn query_rr_on(s: crate::io::Fd, name: &[u8], qtype: u16, ns: u32, port: u16) ->
         Ok(v) if v <= 512 => v,
         _ => return Resp::NoResp,
     };
-    classify(&buf, n, qtype)
+    classify(&buf, qlen, n, qtype)
 }
 
 /// A-record lookup against one nameserver (host-order `net::ipv4` form),
