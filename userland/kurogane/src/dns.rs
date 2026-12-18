@@ -1,11 +1,29 @@
-// DNS A-record resolver over UDP:53.
+// DNS A/AAAA-record resolver over UDP:53.
 // Nameservers come from /proc/net/pnp (guest, populated by DHCP) or
-// /etc/resolv.conf (host runs).
+// /etc/resolv.conf (host runs). `query_rr` classifies replies into positive
+// records, negative answers (NXDOMAIN or no matching record, RFC 2308) and
+// transport failures so the dnscache can cache negatives with the SOA TTL.
 use crate::io::{self};
 use crate::net::{self, PollFd, Sockaddr, SockaddrIn};
 
 const DNS_PORT: u16 = 53;
 const QUERY_TIMEOUT_MS: i32 = 2000;
+
+/// Query types the resolver understands.
+pub const TYPE_A: u16 = 1;
+pub const TYPE_AAAA: u16 = 28;
+
+/// Negative TTL when the reply carries no SOA record (RFC 2308 fallback).
+pub const NEG_TTL_DEFAULT: u32 = 60;
+
+/// Outcome of one upstream query. `Pos` carries the record data (A in the
+/// first 4 bytes, AAAA all 16) and its TTL. `Neg` carries the reply rcode
+/// (3 = NXDOMAIN, 0 = NODATA) and the negative TTL from the SOA.
+pub enum Resp {
+    Pos([u8; 16], u32),
+    Neg(u8, u32),
+    NoResp,
+}
 
 fn trim(s: &[u8]) -> &[u8] {
     let mut a = 0;
@@ -93,7 +111,7 @@ fn rdtsc16() -> u16 {
     lo as u16
 }
 
-fn build_query(name: &[u8], id: u16, buf: &mut [u8; 512]) -> Option<usize> {
+fn build_query(name: &[u8], qtype: u16, id: u16, buf: &mut [u8; 512]) -> Option<usize> {
     if name.is_empty() || name.len() > 253 {
         return None;
     }
@@ -126,7 +144,7 @@ fn build_query(name: &[u8], id: u16, buf: &mut [u8; 512]) -> Option<usize> {
     }
     buf[n] = 0;
     n += 1;
-    buf[n..n + 2].copy_from_slice(&1u16.to_be_bytes());
+    buf[n..n + 2].copy_from_slice(&qtype.to_be_bytes());
     buf[n + 2..n + 4].copy_from_slice(&1u16.to_be_bytes());
     Some(n + 4)
 }
@@ -149,11 +167,17 @@ fn skip_name(buf: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
-/// First A record: (address in `net::ipv4` form, TTL in seconds).
-pub fn parse_a(buf: &[u8; 512], qlen: usize) -> Option<(u32, u32)> {
+/// First record of `qtype` (A needs 4 rdata bytes, AAAA 16): address bytes
+/// and TTL.
+fn parse_addr(buf: &[u8; 512], qlen: usize, qtype: u16) -> Option<([u8; 16], u32)> {
     if qlen < 12 || buf[3] & 0x0F != 0 {
         return None;
     }
+    let want = match qtype {
+        TYPE_A => 4,
+        TYPE_AAAA => 16,
+        _ => return None,
+    };
     let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
     let mut i = qlen;
     for _ in 0..ancount {
@@ -165,55 +189,170 @@ pub fn parse_a(buf: &[u8; 512], qlen: usize) -> Option<(u32, u32)> {
         let ttl = u32::from_be_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]);
         let rdlen = u16::from_be_bytes([buf[i + 8], buf[i + 9]]) as usize;
         let rdata = i + 10;
-        if ty == 1 && rdlen == 4 && rdata + 4 <= buf.len() {
-            let ip = net::ipv4(buf[rdata], buf[rdata + 1], buf[rdata + 2], buf[rdata + 3]);
-            return Some((ip, ttl));
+        if ty == qtype && rdlen == want && rdata + want <= buf.len() {
+            let mut a = [0u8; 16];
+            a[..want].copy_from_slice(&buf[rdata..rdata + want]);
+            return Some((a, ttl));
         }
         i = rdata + rdlen;
     }
     None
 }
 
-/// A-record lookup against one nameserver (host-order `net::ipv4` form),
-/// also returning the record TTL.
-pub fn query4_ttl(name: &[u8], ns: u32, port: u16) -> Option<(u32, u32)> {
-    let s = net::socket(net::AF_INET as u32, net::SOCK_DGRAM, 0).ok()?;
-    let r = query4_on(s, name, ns, port);
+/// First A record: (address in `net::ipv4` form, TTL in seconds).
+pub fn parse_a(buf: &[u8; 512], qlen: usize) -> Option<(u32, u32)> {
+    parse_addr(buf, qlen, TYPE_A)
+        .map(|(a, ttl)| (net::ipv4(a[0], a[1], a[2], a[3]), ttl))
+}
+
+/// First AAAA record: (16 address bytes, TTL in seconds).
+pub fn parse_aaaa(buf: &[u8; 512], qlen: usize) -> Option<([u8; 16], u32)> {
+    parse_addr(buf, qlen, TYPE_AAAA)
+}
+
+fn skip_rrs(buf: &[u8; 512], mut i: usize, count: usize) -> Option<usize> {
+    for _ in 0..count {
+        i = skip_name(buf, i)?;
+        if i + 10 > buf.len() {
+            return None;
+        }
+        let rdlen = u16::from_be_bytes([buf[i + 8], buf[i + 9]]) as usize;
+        i += 10 + rdlen;
+        if i > buf.len() {
+            return None;
+        }
+    }
+    Some(i)
+}
+
+/// SOA MINIMUM from the authority section of a negative reply: the RFC 2308
+/// TTL the cache must store. None when the reply carries no usable SOA.
+pub fn soa_neg_ttl(buf: &[u8; 512], qlen: usize) -> Option<u32> {
+    if qlen < 12 {
+        return None;
+    }
+    let an = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let ns = u16::from_be_bytes([buf[8], buf[9]]) as usize;
+    let mut i = skip_rrs(buf, qlen, an)?;
+    for _ in 0..ns {
+        i = skip_name(buf, i)?;
+        if i + 10 > buf.len() {
+            return None;
+        }
+        let ty = u16::from_be_bytes([buf[i], buf[i + 1]]);
+        let rdlen = u16::from_be_bytes([buf[i + 8], buf[i + 9]]) as usize;
+        let rdata = i + 10;
+        if ty == 6 && rdlen >= 20 && rdata + rdlen <= buf.len() {
+            let p = skip_name(buf, rdata)?;
+            let p = skip_name(buf, p)?;
+            if p + 20 <= rdata + rdlen {
+                return Some(u32::from_be_bytes([
+                    buf[p + 16],
+                    buf[p + 17],
+                    buf[p + 18],
+                    buf[p + 19],
+                ]));
+            }
+            return None;
+        }
+        i = rdata + rdlen;
+    }
+    None
+}
+
+/// Classify a reply for `qtype` into `Resp`.
+fn classify(buf: &[u8; 512], qlen: usize, qtype: u16) -> Resp {
+    if qlen < 12 {
+        return Resp::NoResp;
+    }
+    let rcode = buf[3] & 0x0F;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    if rcode == 3 {
+        let ttl = soa_neg_ttl(buf, qlen).unwrap_or(NEG_TTL_DEFAULT);
+        return Resp::Neg(3, ttl);
+    }
+    if rcode != 0 {
+        return Resp::NoResp;
+    }
+    if ancount > 0 {
+        if let Some(v) = parse_addr(buf, qlen, qtype) {
+            return Resp::Pos(v.0, v.1);
+        }
+    }
+    let ttl = soa_neg_ttl(buf, qlen).unwrap_or(NEG_TTL_DEFAULT);
+    Resp::Neg(0, ttl)
+}
+
+/// Lookup of `qtype` against one nameserver (host-order `net::ipv4` form).
+pub fn query_rr(name: &[u8], qtype: u16, ns: u32, port: u16) -> Resp {
+    let s = match net::socket(net::AF_INET as u32, net::SOCK_DGRAM, 0) {
+        Ok(f) => f,
+        Err(_) => return Resp::NoResp,
+    };
+    let r = query_rr_on(s, name, qtype, ns, port);
     let _ = io::close(s);
     r
 }
 
-/// A-record lookup against one nameserver (host-order `net::ipv4` form).
-pub fn query4(name: &[u8], ns: u32, port: u16) -> Option<u32> {
-    query4_ttl(name, ns, port).map(|(ip, _)| ip)
-}
-
-fn query4_on(s: crate::io::Fd, name: &[u8], ns: u32, port: u16) -> Option<(u32, u32)> {
+fn query_rr_on(s: crate::io::Fd, name: &[u8], qtype: u16, ns: u32, port: u16) -> Resp {
     let sa = SockaddrIn::new(0, 0);
     let p = &sa as *const SockaddrIn as *const Sockaddr;
-    net::bind(s, p, Sockaddr::IN_LEN).ok()?;
+    if net::bind(s, p, Sockaddr::IN_LEN).is_err() {
+        return Resp::NoResp;
+    }
     let mut q = [0u8; 512];
-    let qlen = build_query(name, rdtsc16(), &mut q)?;
+    let qlen = match build_query(name, qtype, rdtsc16(), &mut q) {
+        Some(v) => v,
+        None => return Resp::NoResp,
+    };
     let dst = SockaddrIn::new(net::htons(port), ns.to_be());
     let dp = &dst as *const SockaddrIn as *const Sockaddr;
-    net::sendto(s, &q[..qlen], 0, dp, Sockaddr::IN_LEN).ok()?;
+    if net::sendto(s, &q[..qlen], 0, dp, Sockaddr::IN_LEN).is_err() {
+        return Resp::NoResp;
+    }
     let mut pfd = [PollFd {
         fd: s.0,
         events: net::POLLIN,
         revents: 0,
     }];
-    let r = net::poll(&mut pfd, QUERY_TIMEOUT_MS).ok()?;
+    let r = match net::poll(&mut pfd, QUERY_TIMEOUT_MS) {
+        Ok(v) => v,
+        Err(_) => return Resp::NoResp,
+    };
     if r == 0 {
-        return None;
+        return Resp::NoResp;
     }
     let mut buf = [0u8; 512];
     let mut from = Sockaddr::zero();
     let mut fromlen: u32 = Sockaddr::IN_LEN;
-    let n = net::recvfrom(s, &mut buf, 0, &mut from, &mut fromlen).ok()?;
-    if n > 512 {
-        return None;
+    let n = match net::recvfrom(s, &mut buf, 0, &mut from, &mut fromlen) {
+        Ok(v) if v <= 512 => v,
+        _ => return Resp::NoResp,
+    };
+    classify(&buf, n, qtype)
+}
+
+/// A-record lookup against one nameserver (host-order `net::ipv4` form),
+/// also returning the record TTL. Negatives and transport failures map to
+/// None.
+pub fn query4_ttl(name: &[u8], ns: u32, port: u16) -> Option<(u32, u32)> {
+    match query_rr(name, TYPE_A, ns, port) {
+        Resp::Pos(a, ttl) => Some((net::ipv4(a[0], a[1], a[2], a[3]), ttl)),
+        _ => None,
     }
-    parse_a(&buf, qlen)
+}
+
+/// AAAA-record lookup against one nameserver (16 address bytes, TTL).
+pub fn query6_ttl(name: &[u8], ns: u32, port: u16) -> Option<([u8; 16], u32)> {
+    match query_rr(name, TYPE_AAAA, ns, port) {
+        Resp::Pos(a, ttl) => Some((a, ttl)),
+        _ => None,
+    }
+}
+
+/// A-record lookup against one nameserver (host-order `net::ipv4` form).
+pub fn query4(name: &[u8], ns: u32, port: u16) -> Option<u32> {
+    query4_ttl(name, ns, port).map(|(ip, _)| ip)
 }
 
 /// Resolve `name` to an IPv4 address: dotted quad first, then DNS
