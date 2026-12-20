@@ -58,10 +58,12 @@
 - README.md приведён к текущему CI (10 джоб: хост-смоуки, boot/shell/netboot/dns-shim/pivot/image-boot/selfhost-userland/release), добавлен image-путь mkimage.sh/image-boot-smoke.sh и ссылки на новые доки.
 - Готовность: новичок по README и docs собирает ядро, грузит silex-boot --test или silex.img под OVMF и попадает в dashell; документация регенерируется из кода, а не пишется руками.
 
-## Веха 7. AHCI
+## Веха 7. AHCI - в работе
 
-- Ядро умеет NVMe, SATA-контроллеры (AHCI) не покрыты. Добавить драйвер: PCI-enum класса 0106, init HBA и портов, command list/table с FIS, read/write/flush через blk-интерфейс по образцу nvme, write-fence для целостности jbd2.
-- Гость QEMU с ich9-ahci (q35): GPT и ext4 уже на месте, цель - pivot-сцена и image-boot с SATA-диском вместо NVMe.
+- kernel/src/ahci.rs: драйвер AHCI (PCI class 010601) на blk-интерфейсе - PCI enum, BAR5 ABAR, init порта (CLB/FB, SERR clear), polling вместо MSI, слот 0 на порт. DMA-память только через frame::alloc_pages с bounce-страницей на порт: heap-аллокации для устройства DMA не адресуемы, паттерн как у nvme.
+- Работает: IDENTIFY DEVICE через PRDT, ёмкость из слов 60-61 (LBA28) и 100-103 (LBA48), регистрация диска как sda через blk::register_named, GPT-скан партиций поверх AHCI-чтения. Раскладка command header подтверждена по исходникам QEMU (opts: CFL в битах 0..4, WRITE = 1<<6, C-бит FIS = 0x80, PRDT flags_size по смещению 12).
+- Не добито: READ/WRITE DMA EXT (0x25/0x35) не доезжают до blk-слоя QEMU (aio не выдаётся, TFES/таймаут) при корректном FIS и prepare_buf=512. Следующий шаг: перейти на PIO-команды (0x24/0x34) - путь PIO подтверждён работающим IDENTIFY - затем разобраться с наследованием io_buffer_size между командами и вернуть DMA с порт-прерываниями.
+- Сцена scripts/ahci-boot-smoke.sh: q35 + ich9-ahci + ide-hd, pivot на ext4 sda - включить в CI после оживления чтения.
 - Готовность: silex.img грузится с SATA-диска в QEMU, smoke-сцена в CI.
 
 ## Веха 8. Гипервизор для драйверов (Shizoley)
