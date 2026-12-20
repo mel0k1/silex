@@ -400,3 +400,57 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 cpio busybox-static e2fsprogs
       - name: pivot root smoke
         run: TIMEOUT=300 scripts/pivot-root-smoke.sh
+
+  image-boot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-11
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-none, x86_64-unknown-uefi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            loader -> target
+            userland/apis -> target
+            userland/dashell -> target
+            userland/aetheris -> target
+      - name: install deps
+        run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 e2fsprogs dosfstools mtools ovmf fdisk
+      - name: build silex.img and boot it under OVMF
+        run: TIMEOUT=600 scripts/image-boot-smoke.sh
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [kernel, loader, userland, image-boot]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-11
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-none, x86_64-unknown-uefi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            loader -> target
+            userland/apis -> target
+            userland/dashell -> target
+            userland/aetheris -> target
+      - name: install deps
+        run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 e2fsprogs dosfstools mtools ovmf fdisk
+      - name: build silex.img
+        run: bash scripts/mkimage.sh
+      - name: boot check before publishing
+        run: TIMEOUT=600 scripts/image-boot-smoke.sh
+      - name: publish
+        uses: softprops/action-gh-release@v2
+        with:
+          files: silex.img
