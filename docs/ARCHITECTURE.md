@@ -87,3 +87,29 @@ Kernel behavior is validated continuously through:
 - **Linux-differential ABI suite (`tests/abi/`, `scripts/compare.sh`):** runs deterministic syscall, VM, signal, epoll, and pipe tests on both Ferrite and host Linux under identical QEMU/KVM settings and diffs stdout line by line.
 - **Subsystem smoke & soak suites (`scripts/test-all.sh`, `scripts/soak-desktop.sh`):** exercises ALSA audio, DHCP/DNS/netconsole, ext4/JBD2 crash recovery + `e2fsck`, xHCI USB + HID + Mass Storage, CUDA ABI, 8-CPU SMP chaos under `--features lockdep`, and 24-vCPU desktop soaks.
 - **Host-side formal verification (`tools/ferrite-model/`, `scripts/verify-models.sh`, `scripts/verify-parsers.sh`):** exhaustive Loom concurrency models, Kani/CBMC bounded proofs, and parser/CRC32C invariant checks.
+
+---
+
+## Silex: boot-путь
+
+Silex - это вендоренное в репозиторий ядро Ferrite плюс собственный юзерленд (`userland/`, `libc/`) и сцены сборки/проверки в `scripts/`. Дальше - как система доезжает до шелла.
+
+**Initramfs-путь (QEMU `-kernel`, PVH).** `scripts/silex-boot.sh` собирает cpio с бинарниками юзерленда и `/init` и передаёт ядро с initramfs прямо в PVH-вход. Ядро распаковывает архив в tmpfs и делает `execve` `/init` - это aetheris как PID1: монтирует proc, sysfs и devtmpfs, ставит hostname, запускает `/bin/sh` (симлинк на dashell) и перезапускает консоль при выходе, собирает зомби через `wait4`. Режимы сцены: `--test` проверяет boot-путь по serial-логу, `--shell` даёт интерактивную консоль, `--shell-test` гоняет скрипт-проверку шелла в CI.
+
+**Pivot-путь (дисковый корень).** При cmdline `silex-pivot` aetheris монтирует ext4-раздел NVMe из параметра `pivotroot=`, делает `pivot_root` и `execve` `/init2` - dashell становится PID1 уже на дисковом корне. На диске только свои бинарники: ни busybox, ни glibc. Сцена - `scripts/pivot-root-smoke.sh`.
+
+**Сетевая сцена.** `scripts/silex-netboot.sh` поднимает гостевую сеть SLIRP: DHCP, кэширующий DNS aetheris на 127.0.0.1 и `wget` из apis против хостового HTTP-сервера.
+
+**Image-путь (UEFI).** `scripts/mkimage.sh` собирает `silex.img` - GPT-диск из двух файлов: FAT32 ESP (UEFI-загрузчик, ядро, cmdline в `\EFI\ferrite\`) и ext4-раздел с юзерлендом. OVMF передаёт управление загрузчику, тот читает память ACPI и фреймбуфер GOP, уходит через `ExitBootServices` и входит в тот же PVH-вход ядра. В образе aetheris как PID1 читает `/etc/init.conf` (строки `имя: /путь арг`), запускает сервисы и поднимает консольный dashell; без конфига - дефолтная консоль. Проверка - `scripts/image-boot-smoke.sh`, на тегах CI публикует собранный образ.
+
+**Selfhost.** `scripts/selfhost.sh` пакует в initramfs rustc, cargo, rust-lld, линковщик и вендоренные исходники: гость собирает и запускает Rust-программу, затем компилирует само ядро (`cargo build --offline`) внутри Silex и валидирует результат. `scripts/selfhost-userland.sh` собирает в госте юзерленд: kurogane, dashell, apis, aetheris.
+
+## Silex: устройство юзерленда
+
+Юзерленд свой и не использует libc: готовые Rust-библиотеки уровня libc (relibc, rustix) есть, но база своя - маленькая, прозрачная, растёт под нужды Silex.
+
+- **kurogane** (`userland/kurogane/`) - базовая библиотека вместо glibc/musl. Нижний слой - `sys.rs`: `syscall0..6` на inline-asm и константы номеров `nr` (таблица с номерами Linux ABI и обработчиками ядра - [SYSCALLS.md](SYSCALLS.md)). Над ними модули: `io` (файлы, poll, ioctl), `fs` (каталоги, mount, chroot, pivot_root, symlink), `net` (сокеты, sockaddr, DNS-резолвер `dns.rs`), `process` (fork, execve, wait4, pid), `signal` (sigaction со своим SA_RESTORER-трамплином, kill), `stat`, `time`, `termios`, `env`, `errno`. Ошибки - errno через отрицательный возврат в диапазоне `-4095..0`, как в Linux. Бинарники kurogane на `no_std` собираются под x86-64-v3 и одинаково работают на Linux-хосте и в Silex - это проверяют CI-смоуки.
+- **dashell** (`userland/dashell/`) - шелл: конвейеры, `&&`/`||`, редиректы, heredoc, задания (`&`, jobs, fg, bg, wait, ^Z), raw-редактор с историей и Tab-дополнением. Гайд по синтаксису и отличиям от POSIX sh - [DASHELL.md](DASHELL.md).
+- **apis** (`userland/apis/`) - один busybox-подобный бинарник: 38 апплетов, выбираемых по `argv[0]`, от `cat`/`ls`/`grep` до `wget`, `netcat`, `uname`, `dmesg`. Хост-смоук - `scripts/test-apis.sh`.
+- **aetheris** (`userland/aetheris/`) - init и супервизор: PID1 по `/etc/init.conf`, рестарт консоли, `SIGUSR1`/`SIGUSR2` для poweroff/reboot, pivot-сцена и кэширующий DNS-сервер на 127.0.0.1 (модуль `dns_cache.rs`), который раздаёт ответы апстрим-резолвера kurogane.
+- **Чужие бинарники.** Незатронутые glibc/musl-бинарники ядро исполняет нативно: PT_INTERP, TLS, robust futex, vDSO. `getaddrinfo` закрывается LD_PRELOAD-шимом (`libc/getaddrinfo.c`), который указывает на DNS-кэш aetheris; в selfhost-сцене внутри Silex работают rustc и cargo.

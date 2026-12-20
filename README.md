@@ -37,7 +37,7 @@
 | tools/ferrite-model/ | модели Loom и формальные проверки |
 | third_party/smoltcp/ | форк smoltcp с ограничением частоты neighbor discovery |
 | scripts/ | сборка, запуск в QEMU, дымовые тесты |
-| docs/ | архитектура, тестирование, роадмап |
+| docs/ | архитектура, тестирование, роадмап, таблица syscall-ов kurogane, гайд по dashell |
 
 ## Сборка
 
@@ -53,16 +53,16 @@ cargo build --release
 cargo build --release --manifest-path loader/Cargo.toml
 ```
 
-CI при каждом пуше собирает ядро и загрузчик, гоняет smoke юзерленда на хосте и boot smoke с pivot-root в QEMU.
+CI при каждом пуше собирает ядро, загрузчик и весь юзерленд, гоняет хост-смоуки (aetheris, apis, kurogane net, dashell в обычном и интерактивном режимах), а в QEMU - boot, shell, netboot, dns-shim, pivot-root, загрузку собранного silex.img под OVMF и selfhost-сборку юзерленда в госте. На тегах джоба release собирает silex.img, проверяет его загрузку и публикует артефактом.
 
 ## Userland
 
 Пользовательский мир свой, на Rust, без libc. Номера системных вызовов, errno и поведение у kurogane совпадают с Linux ABI, поэтому её бинарники одинаково работают в Silex и на обычном Linux, что и проверяют CI-смоуки на хосте.
 
-- userland/kurogane - syscall-обёртки и safe API поверх них: файлы и каталоги, mount и chroot, pivot_root, fork, execve, wait4, сигналы со своим SA_RESTORER-трамплином, stat и fstat, termios, env, разбор argv.
-- userland/dashell - шелл: конвейеры через pipe и dup2, перенаправления >, >> и <, фон &, расширения $VAR и $?, встроенные cd, pwd, echo, env, export, exit, скрипты из файла и режим -c. В терминале raw-режим: история на 32 команды, стрелки и backspace, Ctrl-C, Tab-дополнение с общим префиксом и списком.
+- userland/kurogane - syscall-обёртки и safe API поверх них: файлы и каталоги, mount и chroot, pivot_root, fork, execve, wait4, сигналы со своим SA_RESTORER-трамплином, stat и fstat, termios, env, разбор argv. Таблица вызовов с номерами Linux ABI - docs/SYSCALLS.md.
+- userland/dashell - шелл: конвейеры через pipe и dup2, перенаправления >, >> и <, фон &, расширения $VAR и $?, встроенные cd, pwd, echo, env, export, exit, скрипты из файла и режим -c. В терминале raw-режим: история на 32 команды, стрелки и backspace, Ctrl-C, Tab-дополнение с общим префиксом и списком. Полный гайд - docs/DASHELL.md.
 - userland/apis - busybox в одном бинарнике: cat, ls, ps, grep, head, tail, wc, mkdir, touch, rm, cp, mv, echo, env, sync, free, uptime, poweroff, reboot. uname печатает поля uname(2) (-a/-s/-n/-r/-v/-m/-o), dmesg читает кольцевой буфер лога ядра из /proc/kmsg или через syslog(2) (syscall 103), с -c очищает буфер. Апплет выбирается по argv[0], тесты идут через scripts/test-apis.sh.
-- userland/aetheris - init: монтирует proc, sysfs и devtmpfs, ставит hostname из /etc/hostname, запускает /bin/sh и перезапускает его, собирает зомби через wait4. SIGUSR1 выключает питание, SIGUSR2 перезагружает. При cmdline silex-pivot монтирует ext4-раздел из параметра pivotroot= и делает pivot_root на него.
+- userland/aetheris - init: монтирует proc, sysfs и devtmpfs, ставит hostname из /etc/hostname, запускает /bin/sh и перезапускает его, собирает зомби через wait4. SIGUSR1 выключает питание, SIGUSR2 перезагружает. При cmdline silex-pivot монтирует ext4-раздел из параметра pivotroot= и делает pivot_root на него. В образе PID1 читает /etc/init.conf (строки "имя: /путь арг"), запускает сервисы и при пустом конфиге поднимает дефолтную консоль; встроенный DNS-кэш слушает 127.0.0.1 и раздаёт ответы апстрим-резолвера kurogane.
 
 Готовые Rust-библиотеки уровня libc есть (relibc, rustix), но базу делаем свою: она маленькая, прозрачная и растёт ровно под нужды Silex.
 
@@ -84,7 +84,10 @@ scripts/silex-boot.sh --test
 scripts/silex-boot.sh --shell
 scripts/silex-boot.sh --shell-test
 scripts/pivot-root-smoke.sh
+scripts/silex-netboot.sh --test
 ```
+
+Второй путь - образ: scripts/mkimage.sh собирает silex.img (GPT с ESP и ext4-разделом, UEFI-загрузчик + ядро + свои бинарники), scripts/image-boot-smoke.sh грузит его под OVMF и проверяет smoke по serial-логу.
 
 ./scripts/compare.sh гоняет дифференциальные тесты ABI против Linux, ./scripts/ferrite-vm.sh грузит гостя без диска. Полный список с флагами - в docs/TESTING.md.
 
