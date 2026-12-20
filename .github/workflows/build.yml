@@ -129,7 +129,7 @@ jobs:
           $D df /tmp | awk '$6 == "/tmp"' | grep '%' >/dev/null
           $D uname -s | grep -q '^Linux$'
           $D uname -a | grep -q "$(uname -r)"
-          $D dmesg >/dev/null 2>&1; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 1 ]
+          rc=0; $D dmesg >/dev/null 2>&1 || rc=$?; [ $rc -eq 0 ] || [ $rc -eq 1 ]
           mkdir -p /tmp/apis-du/a/b
           echo x > /tmp/apis-du/f
           echo y > /tmp/apis-du/a/b/g
