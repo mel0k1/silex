@@ -34,7 +34,7 @@ chmod 755 "$vm/root/init"
 if [[ $mode = --shell || $mode = --shell-test ]]; then
     cp "$APIS" "$vm/root/bin/apis"
     chmod 755 "$vm/root/bin/apis"
-    for a in cat ls ps pidof netcat wget poweroff reboot echo env cp free grep head mkdir mv rm sync tail touch uptime wc true false ln chmod date sleep sort uniq df du find xargs kill; do ln -s apis "$vm/root/bin/$a"; done
+    for a in cat ls ps pidof netcat wget poweroff reboot echo env cp free grep head mkdir mv rm sync tail touch uptime wc true false ln chmod date sleep sort uniq df du find xargs kill uname dmesg; do ln -s apis "$vm/root/bin/$a"; done
     cp "$DASHELL" "$vm/root/bin/sh"
     chmod 755 "$vm/root/bin/sh"
     cp "$NETTEST" "$vm/root/bin/nettest"
@@ -68,7 +68,7 @@ if [[ $mode = --test ]]; then
 elif [[ $mode = --shell-test ]]; then
     (
         sleep 30
-        printf 'version\necho SHELL_BOOT_OK\nver\t\napis version\napis echo BEE_WORKS\napis env PIGEON=xx apis env\nls /bin\ncat /proc/version\nps\napis wc /etc/hostname\napis head -n 1 /etc/hostname\napis grep -c silex /etc/hostname\napis mkdir d1\napis touch d1/f\napis cp d1/f d1/g\napis mv d1/g d1/h\napis ls d1\napis rm -r d1\napis ls d1\napis free\napis uptime\ntrue && echo GUEST_AND_OK\ncat << EOF\nGUEST_HD_OK\nEOF\napis date +%%s\napis sleep 0.1\napis ln -s /bin/cat gcat\napis chmod 755 gcat\napis find /bin -name cat\napis sort /etc/hostname\napis uniq -c /etc/hostname\napis echo a b | apis xargs echo got\napis df /\napis du /etc\napis kill -9 999999\nnettest\napis pidof init\napis pidof nosuch-x\necho PIDOF_RC=$?\n'
+        printf 'version\necho SHELL_BOOT_OK\nver\t\napis version\napis echo BEE_WORKS\napis env PIGEON=xx apis env\nuname -r\ndmesg >/dev/null; echo DMESG_RC=$?\nls /bin\ncat /proc/version\nps\napis wc /etc/hostname\napis head -n 1 /etc/hostname\napis grep -c silex /etc/hostname\napis mkdir d1\napis touch d1/f\napis cp d1/f d1/g\napis mv d1/g d1/h\napis ls d1\napis rm -r d1\napis ls d1\napis free\napis uptime\ntrue && echo GUEST_AND_OK\ncat << EOF\nGUEST_HD_OK\nEOF\napis date +%%s\napis sleep 0.1\napis ln -s /bin/cat gcat\napis chmod 755 gcat\napis find /bin -name cat\napis sort /etc/hostname\napis uniq -c /etc/hostname\napis echo a b | apis xargs echo got\napis df /\napis du /etc\napis kill -9 999999\nnettest\napis pidof init\napis pidof nosuch-x\necho PIDOF_RC=$?\n'
         printf '[ -f /bin/sh ] && echo BRACKET_OK\n[ 1 -lt 3 ] && echo NUM_OK\ntest -d /tmp && echo TESTD_OK\n[ ! -f /nope-x ] && echo TESTNOT_OK\nsleep 2 & jobs\n'
         sleep 1
         printf 'fg\n'
@@ -116,6 +116,8 @@ elif [[ $mode = --shell-test ]]; then
     grep -qE '^[0-9]+[[:space:]]+/etc[[:space:]]*$' "$vm/serial.log" || { echo "GREPFAIL: du"; gfail=1; }
     grep -qE '[0-9]+% /[[:space:]]*$' "$vm/serial.log" || { echo "GREPFAIL: df"; gfail=1; }
     grep -q 'ESRCH' "$vm/serial.log" || { echo "GREPFAIL: ESRCH"; gfail=1; }
+    grep -qE '^7\.3\.6-ferrite[[:space:]]*$' "$vm/serial.log" || { echo "GREPFAIL: uname"; gfail=1; }
+    grep -q '^DMESG_RC=0' "$vm/serial.log" || { echo "GREPFAIL: dmesg"; gfail=1; }
     grep -qE '^1[[:space:]]*$' "$vm/serial.log" || { echo "GREPFAIL: pidof-init"; gfail=1; }
     grep -q '^PIDOF_RC=1' "$vm/serial.log" || { echo "GREPFAIL: pidof-rc"; gfail=1; }
     grep -q 'KURO_NET_OK' "$vm/serial.log" || { echo "GREPFAIL: nettest"; gfail=1; }

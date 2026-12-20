@@ -41,7 +41,7 @@ cp "$DASHELL" "$ROOT_SRC/bin/dashell"
 cp "$APIS" "$ROOT_SRC/bin/apis"
 chmod 755 "$ROOT_SRC/init2" "$ROOT_SRC/bin/dashell" "$ROOT_SRC/bin/apis"
 ln -s dashell "$ROOT_SRC/bin/sh"
-for a in cat ls ps echo env wc head tail grep mkdir touch rm cp mv sync free uptime true false poweroff reboot ln chmod date sleep sort uniq df du find xargs kill; do
+for a in cat ls ps echo env wc head tail grep mkdir touch rm cp mv sync free uptime true false poweroff reboot ln chmod date sleep sort uniq df du find xargs kill uname dmesg; do
     ln -s apis "$ROOT_SRC/bin/$a"
 done
 printf 'silex\n' > "$ROOT_SRC/etc/hostname"
@@ -67,7 +67,7 @@ fi
 # 3. boot under TCG with initramfs + NVMe disk
 LOG="$DIR/pivot.log"
 rm -f "$LOG"
-( i=0; while [ $i -lt 150 ] && ! grep -q 'pivot exec' "$LOG" 2>/dev/null; do sleep 2; i=$((i+1)); done; sleep 1; printf 'version\napis echo PIVOT_APIS_OK\ncat /rootfs.marker\nwc -l /etc/hostname\nmkdir /d1\ntouch /d1/f1\ncp /rootfs.marker /f2\ncat /f2\nls /d1\ndashell /etc/smoke.sh\nrm -r /d1\nrm /f2\nls /d1\nls /f2\npoweroff\n' ) | timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
+( i=0; while [ $i -lt 150 ] && ! grep -q 'pivot exec' "$LOG" 2>/dev/null; do sleep 2; i=$((i+1)); done; sleep 1; printf 'version\nuname -r\ndmesg >/dev/null; echo PIVOT_DMESG_RC=$?\napis echo PIVOT_APIS_OK\ncat /rootfs.marker\nwc -l /etc/hostname\nmkdir /d1\ntouch /d1/f1\ncp /rootfs.marker /f2\ncat /f2\nls /d1\ndashell /etc/smoke.sh\nrm -r /d1\nrm /f2\nls /d1\nls /f2\npoweroff\n' ) | timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
     -machine q35 -accel tcg -cpu max -smp "$SMP" -m "$MEM" \
     -display none -monitor none -serial stdio -no-reboot -nic none \
     -device isa-debug-exit,iobase=0xf4,iosize=4 \
@@ -83,6 +83,8 @@ grep -q 'pivot mount ok' "$LOG" || { echo "FAIL: ext4 mount by init failed" >&2;
 grep -q 'pivot ok' "$LOG" || { echo "FAIL: pivot_root failed" >&2; exit 1; }
 grep -q 'pivot exec' "$LOG" || { echo "FAIL: exec from new root missing" >&2; exit 1; }
 grep -q 'dashell 0.1.0' "$LOG" || { echo "FAIL: dashell binary did not run from ext4 root" >&2; exit 1; }
+grep -qE '^7\.3\.6-ferrite[[:space:]]*$' "$LOG" || { echo "FAIL: uname -r from disk root" >&2; exit 1; }
+grep -q 'PIVOT_DMESG_RC=0' "$LOG" || { echo "FAIL: dmesg from disk root" >&2; exit 1; }
 grep -q 'PIVOT_APIS_OK' "$LOG" || { echo "FAIL: apis echo from disk root" >&2; exit 1; }
 grep -q 'PIVOT_EXT4_ROOT_OK=1' "$LOG" || { echo "FAIL: apis cat from disk root" >&2; exit 1; }
 grep -q '1 /etc/hostname' "$LOG" || { echo "FAIL: apis wc from disk root" >&2; exit 1; }

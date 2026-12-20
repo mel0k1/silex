@@ -111,13 +111,29 @@ mkdir -p "$T/md"
 echo a > "$T/x1"; echo b > "$T/x2"
 "$APIS" mv "$T/x1" "$T/x2" "$T/md"; chk "mv-multi" "a b" "$(cat "$T/md/x1") $(cat "$T/md/x2")"
 
+# uname
+out=$("$APIS" uname); chk "uname-s" "$(uname -s)" "$out"
+out=$("$APIS" uname -r); chk "uname-r" "$(uname -r)" "$out"
+out=$("$APIS" uname -m); chk "uname-m" "$(uname -m)" "$out"
+out=$("$APIS" uname -n); chk "uname-n" "$(uname -n)" "$out"
+"$APIS" uname -a | grep -q "$(uname -r)"; chk "uname-a" "0" "$?"
+chkrc "uname-badopt" 1 "$APIS" uname -q
+
+# dmesg (kernel ring; restricted hosts fail with EPERM — accept 0 or 1)
+"$APIS" dmesg >/dev/null 2>&1; drc=$?
+if [ "$drc" = 0 ] || [ "$drc" = 1 ]; then echo "ok dmesg-rc"; else echo "FAIL dmesg-rc: $drc"; fail=1; fi
+if [ "$drc" = 0 ]; then
+    "$APIS" dmesg | grep -q 'Linux'; chk "dmesg-content" "0" "$?"
+fi
+
 # sync / free / uptime / version / usage
 "$APIS" sync; chk "sync" "0" "$?"
 "$APIS" free | head -1 | grep -q 'total'; chk "free-hdr" "0" "$?"
 "$APIS" free | grep -q '^Mem:'; chk "free-mem" "0" "$?"
 "$APIS" uptime | grep -qE ' up .+ load average: '; chk "uptime" "0" "$?"
 "$APIS" version | grep -q 'apis 0.1.0'; chk "version" "0" "$?"
-"$APIS" 2>&1 | grep -q 'wc$'; chk "usage" "0" "$?"
+"$APIS" 2>&1 | grep -q 'xargs$'; chk "usage" "0" "$?"
+"$APIS" 2>&1 | grep -q 'dmesg'; chk "usage-dmesg" "0" "$?"
 
 rm -rf "$T"
 if [ "$fail" = 0 ]; then echo "ALL PASS"; else echo "SOME FAILED"; exit 1; fi

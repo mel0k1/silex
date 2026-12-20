@@ -31,7 +31,7 @@
 | vdso/ | vDSO: clock_gettime, gettimeofday, time, getcpu, getrandom |
 | userland/kurogane/ | базовая библиотека вместо glibc и musl: сырые syscall и safe API |
 | userland/dashell/ | шелл системы: пайпы, редиректы, скрипты, история, Tab-дополнение |
-| userland/apis/ | один бинарник вместо busybox: 20 апплетов по argv[0] |
+| userland/apis/ | один бинарник вместо busybox: 38 апплетов по argv[0], от ln и df до wget, netcat, uname и dmesg |
 | userland/aetheris/ | init системы: ФС, hostname, рестарт шелла, poweroff, pivot_root |
 | tests/ | регрессионные тесты ABI, звук, бенчмарки |
 | tools/ferrite-model/ | модели Loom и формальные проверки |
@@ -61,7 +61,7 @@ CI при каждом пуше собирает ядро и загрузчик,
 
 - userland/kurogane - syscall-обёртки и safe API поверх них: файлы и каталоги, mount и chroot, pivot_root, fork, execve, wait4, сигналы со своим SA_RESTORER-трамплином, stat и fstat, termios, env, разбор argv.
 - userland/dashell - шелл: конвейеры через pipe и dup2, перенаправления >, >> и <, фон &, расширения $VAR и $?, встроенные cd, pwd, echo, env, export, exit, скрипты из файла и режим -c. В терминале raw-режим: история на 32 команды, стрелки и backspace, Ctrl-C, Tab-дополнение с общим префиксом и списком.
-- userland/apis - busybox в одном бинарнике: cat, ls, ps, grep, head, tail, wc, mkdir, touch, rm, cp, mv, echo, env, sync, free, uptime, poweroff, reboot. Апплет выбирается по argv[0], тесты идут через scripts/test-apis.sh.
+- userland/apis - busybox в одном бинарнике: cat, ls, ps, grep, head, tail, wc, mkdir, touch, rm, cp, mv, echo, env, sync, free, uptime, poweroff, reboot. uname печатает поля uname(2) (-a/-s/-n/-r/-v/-m/-o), dmesg читает кольцевой буфер лога ядра из /proc/kmsg или через syslog(2) (syscall 103), с -c очищает буфер. Апплет выбирается по argv[0], тесты идут через scripts/test-apis.sh.
 - userland/aetheris - init: монтирует proc, sysfs и devtmpfs, ставит hostname из /etc/hostname, запускает /bin/sh и перезапускает его, собирает зомби через wait4. SIGUSR1 выключает питание, SIGUSR2 перезагружает. При cmdline silex-pivot монтирует ext4-раздел из параметра pivotroot= и делает pivot_root на него.
 
 Готовые Rust-библиотеки уровня libc есть (relibc, rustix), но базу делаем свою: она маленькая, прозрачная и растёт ровно под нужды Silex.

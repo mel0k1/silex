@@ -10,6 +10,7 @@ use kurogane::env::Args;
 use kurogane::errno::Errno;
 use kurogane::fs;
 use kurogane::io::{self};
+use kurogane::klog;
 use kurogane::net::{self, PollFd, SockaddrIn};
 use kurogane::process;
 use kurogane::signal::{self, SigAction};
@@ -25,6 +26,7 @@ const READBUF: usize = 4096;
 const ENVADD_CAP: usize = 4096;
 const TAIL_CAP: usize = 65536;
 const LBUF_CAP: usize = 8192;
+const DMESG_CAP: usize = 65536;
 
 global_asm!(
     ".globl _start",
@@ -46,6 +48,7 @@ static mut ENVADD: [u8; ENVADD_CAP] = [0; ENVADD_CAP];
 static mut ENVADD_N: usize = 0;
 static mut TAILBUF: [u8; TAIL_CAP] = [0; TAIL_CAP];
 static mut LBUF: [u8; LBUF_CAP] = [0; LBUF_CAP];
+static mut DMESGB: [u8; DMESG_CAP] = [0; DMESG_CAP];
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
@@ -3621,8 +3624,141 @@ fn xargs_cmd(args: &Args, first: usize) -> i32 {
     }
 }
 
+fn uname_cmd(args: &Args, first: usize) -> i32 {
+    let mut all = false;
+    let mut want_s = false;
+    let mut want_n = false;
+    let mut want_r = false;
+    let mut want_v = false;
+    let mut want_m = false;
+    let mut want_o = false;
+    let argc = args.argc();
+    let mut i = first;
+    while i < argc {
+        let a = strip0(unsafe { args.arg(i) }.unwrap_or(b""));
+        if a.first() == Some(&b'-') && a.len() > 1 {
+            if eq(a, b"--help") {
+                err_out(b"apis: uname [-asnrvmpio]\n");
+                return 0;
+            }
+            let mut k = 1usize;
+            while k < a.len() {
+                match a[k] {
+                    b'a' => all = true,
+                    b's' => want_s = true,
+                    b'n' => want_n = true,
+                    b'r' => want_r = true,
+                    b'v' => want_v = true,
+                    b'm' | b'p' => want_m = true,
+                    b'o' => want_o = true,
+                    _ => {
+                        err_out(b"uname: invalid option\n");
+                        return 1;
+                    }
+                }
+                k += 1;
+            }
+        } else {
+            err_out(b"uname: extra operand\n");
+            return 1;
+        }
+        i += 1;
+    }
+    let u = match process::uname() {
+        Ok(u) => u,
+        Err(e) => {
+            err_msg(b"uname", b"uname", e);
+            return 1;
+        }
+    };
+    if all {
+        want_s = true;
+        want_n = true;
+        want_r = true;
+        want_v = true;
+        want_m = true;
+        want_o = true;
+    }
+    if !want_s && !want_n && !want_r && !want_v && !want_m && !want_o {
+        want_s = true;
+    }
+    let fields: [(&[u8], bool); 6] = [
+        (process::UtsName::field(&u.sysname), want_s),
+        (process::UtsName::field(&u.nodename), want_n),
+        (process::UtsName::field(&u.release), want_r),
+        (process::UtsName::field(&u.version), want_v),
+        (process::UtsName::field(&u.machine), want_m),
+        (b"GNU/Linux", want_o),
+    ];
+    let mut k = 0;
+    let mut first_f = true;
+    while k < 6 {
+        if fields[k].1 {
+            if !first_f {
+                out(&[b' ']);
+            }
+            out(fields[k].0);
+            first_f = false;
+        }
+        k += 1;
+    }
+    out(b"\n");
+    0
+}
+
+fn dmesg_cmd(args: &Args, first: usize) -> i32 {
+    let mut clear = false;
+    let argc = args.argc();
+    let mut i = first;
+    while i < argc {
+        let a = strip0(unsafe { args.arg(i) }.unwrap_or(b""));
+        if eq(a, b"-c") {
+            clear = true;
+        } else if eq(a, b"-r") {
+        } else if eq(a, b"-s") {
+            i += 1;
+        } else {
+            err_out(b"dmesg: invalid option\n");
+            return 1;
+        }
+        i += 1;
+    }
+    let buf: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(addr_of_mut!(DMESGB) as *mut u8, DMESG_CAP) };
+    let mut n = match read_file(b"/proc/kmsg\0", buf) {
+        Ok(n) => n,
+        Err(_) => 0,
+    };
+    if n == 0 {
+        n = match klog::syslog(klog::KLOG_READ_ALL, buf) {
+            Ok(n) => n,
+            Err(e) => {
+                err_out(b"apis: dmesg: ");
+                err_out(e.name().as_bytes());
+                err_out(b"\n");
+                return 1;
+            }
+        };
+    }
+    out(&buf[..n]);
+    if n > 0 && buf[n - 1] != b'\n' {
+        out(b"\n");
+    }
+    if clear {
+        match klog::syslog(klog::KLOG_CLEAR, &mut [0u8; 1]) {
+            Ok(_) => {}
+            Err(e) => {
+                err_out(b"apis: dmesg: ");
+                err_out(e.name().as_bytes());
+                err_out(b"\n");
+                return 1;
+            }
+        }
+    }
+    0
+}
+
 fn usage() -> i32 {
-    err_out(b"apis: cat, chmod, cp, date, df, du, echo, env, false, find, free, grep, head, kill, ln, ls, mkdir, mv, ps, poweroff, reboot, rm, sleep, sort, sync, tail, touch, true, uniq, uptime, version, wc, xargs\n");
+    err_out(b"apis: cat, chmod, cp, date, df, dmesg, du, echo, env, false, find, free, grep, head, kill, ln, ls, mkdir, mv, ps, poweroff, reboot, rm, sleep, sort, sync, tail, touch, true, uname, uniq, uptime, version, wc, xargs\n");
     1
 }
 
@@ -3648,6 +3784,8 @@ fn rust_main() -> i32 {
         date_cmd(&args, first)
     } else if eq(name, b"df") {
         df_cmd(&args, first)
+    } else if eq(name, b"dmesg") {
+        dmesg_cmd(&args, first)
     } else if eq(name, b"du") {
         du_cmd(&args, first)
     } else if eq(name, b"echo") {
@@ -3700,6 +3838,8 @@ fn rust_main() -> i32 {
         touch_cmd(&args, first)
     } else if eq(name, b"true") {
         true_cmd()
+    } else if eq(name, b"uname") {
+        uname_cmd(&args, first)
     } else if eq(name, b"uniq") {
         uniq_cmd(&args, first)
     } else if eq(name, b"uptime") {
