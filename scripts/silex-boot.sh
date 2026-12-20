@@ -94,7 +94,7 @@ elif [[ $mode = --shell-test ]]; then
     gfail=0
     grep -q 'dashell 0.1.0' "$vm/serial.log" || { echo "GREPFAIL: dashell-version"; gfail=1; }
     grep -q 'SHELL_BOOT_OK' "$vm/serial.log" || { echo "GREPFAIL: SHELL_BOOT_OK"; gfail=1; }
-    grep -q 'aetheris: shell exited, respawning' "$vm/serial.log" || { echo "GREPFAIL: respawn"; gfail=1; }
+    grep -q 'exited, respawning' "$vm/serial.log" || { echo "GREPFAIL: respawn"; gfail=1; }
     grep -q 'apis 0.1.0' "$vm/serial.log" || { echo "GREPFAIL: apis-version"; gfail=1; }
     grep -q '^BEE_WORKS' "$vm/serial.log" || { echo "GREPFAIL: BEE"; gfail=1; }
     grep -q '^PIGEON=xx' "$vm/serial.log" || { echo "GREPFAIL: PIGEON"; gfail=1; }

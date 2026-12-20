@@ -436,7 +436,7 @@ jobs:
         with:
           workspaces: . -> target
       - name: install deps
-        run: sudo apt-get update && sudo apt-get install --yes lld cpio busybox-static
+        run: sudo apt-get update && sudo apt-get install --yes lld cpio busybox-static qemu-system-x86
       - name: build the userland inside the guest
         run: SMP=2 MEM=4096 TIMEOUT=2400 scripts/selfhost-userland.sh
 
