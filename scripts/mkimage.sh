@@ -16,9 +16,12 @@ WORK="${WORK:-$(mktemp -d /tmp/silex-img.XXXXXX)}"
 mkdir -p "$WORK"
 HOSTBIN="${HOSTBIN:-/home/z/my-project/.toolchain/host-tools/bin}"
 export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HOSTBIN/../usr/lib/x86_64-linux-gnu:$HOSTBIN/../lib/x86_64-linux-gnu"
-MKFAT="${MKFAT:-$HOSTBIN/mkfs.vfat}"
-SFDISK="${SFDISK:-$HOSTBIN/sfdisk}"
-MTOOLS=(-i)  # filled in below
+# prefer system tools (CI runner), fall back to the sandbox toolchain
+SFDISK="${SFDISK:-$(command -v sfdisk || echo "$HOSTBIN/sfdisk")}"
+MKFAT="${MKFAT:-$(command -v mkfs.vfat || echo "$HOSTBIN/mkfs.vfat")}"
+MCOPY="${MCOPY:-$(command -v mcopy || echo "$HOSTBIN/mcopy")}"
+MMD="${MMD:-$(command -v mmd || echo "$HOSTBIN/mmd")}"
+MKE2FS="${MKE2FS:-$(command -v mke2fs || echo "$HOSTBIN/mke2fs")}"
 
 [ -x "$KERNEL" ] || cargo build -q --release
 [ -f "$LOADER" ] || (cd loader && cargo build -q --release)
@@ -26,9 +29,7 @@ MTOOLS=(-i)  # filled in below
 [ -x "$DASHELL" ] || (cd userland/dashell && cargo build -q --release)
 [ -x "$AETHERIS" ] || (cd userland/aetheris && cargo build -q --release)
 
-MCOPY="${MCOPY:-$HOSTBIN/mcopy}"
-MMD="${MMD:-$HOSTBIN/mmd}"
-command -v mcopy >/dev/null 2>&1 && MCOPY=mcopy && MMD=mmd
+command -v mcopy >/dev/null 2>&1 || true
 
 # partition geometry (512-byte sectors)
 ESP_START=2048
@@ -72,7 +73,7 @@ done
 printf 'silex\n' > "$ROOT_SRC/etc/hostname"
 ROOT="$WORK/root.img"
 truncate -s $((ROOT_SECTORS * 512)) "$ROOT"
-mke2fs -q -F -O extents,^has_journal,^metadata_csum -d "$ROOT_SRC" "$ROOT"
+"$MKE2FS" -q -F -O extents,^has_journal,^metadata_csum -d "$ROOT_SRC" "$ROOT"
 
 # 4. assemble
 dd if="$ESP" of="$IMG" bs=512 seek=$ESP_START conv=notrunc status=none
