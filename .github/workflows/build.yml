@@ -423,6 +423,23 @@ jobs:
       - name: build silex.img and boot it under OVMF
         run: TIMEOUT=600 scripts/image-boot-smoke.sh
 
+  selfhost-userland:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-11
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+      - name: install deps
+        run: sudo apt-get update && sudo apt-get install --yes lld cpio busybox-static
+      - name: build the userland inside the guest
+        run: SMP=2 MEM=4096 TIMEOUT=2400 scripts/selfhost-userland.sh
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [kernel, loader, userland, image-boot]
