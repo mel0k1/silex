@@ -28,6 +28,7 @@ mod pci;
 mod virtio;
 mod nv_rs;
 mod nvme;
+mod ahci;
 mod pgo;
 mod prof;
 #[cfg(feature = "nvidia")]
@@ -166,6 +167,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     nv_rs::probe();
     klog::stage(2, 5, "STORAGE, USB, NETWORK & AUDIO");
     nvme::init();
+    ahci::init();
     usb::init();
     inet::init(bi.cmdline);
     sound::init();
