@@ -61,6 +61,8 @@ pub mod nr {
     pub const READLINK: usize = 89;
     pub const CHMOD: usize = 90;
     pub const STATFS: usize = 137;
+    pub const UNAME: usize = 63;
+    pub const SYSLOG: usize = 103;
     pub const SYNC: usize = 162;
     pub const UTIMES: usize = 235;
     pub const REBOOT: usize = 169;

@@ -5,6 +5,7 @@ pub mod env;
 pub mod errno;
 pub mod fs;
 pub mod io;
+pub mod klog;
 pub mod net;
 pub mod process;
 pub mod signal;

@@ -83,3 +83,37 @@ pub fn kill(pid: i32, sig: i32) -> Result<(), Errno> {
 pub fn signaled(status: i32) -> bool {
     status & 0x7f != 0
 }
+
+pub struct UtsName {
+    pub sysname: [u8; 65],
+    pub nodename: [u8; 65],
+    pub release: [u8; 65],
+    pub version: [u8; 65],
+    pub machine: [u8; 65],
+    pub domainname: [u8; 65],
+}
+
+impl UtsName {
+    pub const fn zeroed() -> UtsName {
+        UtsName {
+            sysname: [0; 65],
+            nodename: [0; 65],
+            release: [0; 65],
+            version: [0; 65],
+            machine: [0; 65],
+            domainname: [0; 65],
+        }
+    }
+
+    pub fn field(f: &[u8; 65]) -> &[u8] {
+        let n = f.iter().position(|&c| c == 0).unwrap_or(65);
+        &f[..n]
+    }
+}
+
+pub fn uname() -> Result<UtsName, Errno> {
+    let mut u = UtsName::zeroed();
+    let ret = unsafe { sys::syscall1(nr::UNAME, &mut u as *mut UtsName as usize) };
+    sys::cvt(ret)?;
+    Ok(u)
+}
