@@ -6,7 +6,7 @@
 
 - Ядро (около 64 тысяч строк): ext4 с jbd2, NVMe с write-fence, USB xHCI/HID/MSC/UVC, звук, сеть virtio-net и igc поверх smoltcp, DHCP, DRM, NVIDIA OpenRM, SMP, seccomp, namespaces, kexec, vDSO.
 - Юзерленд (около 7 тысяч строк): kurogane, dashell, apis, aetheris.
-- CI: сборка ядра и загрузчика, smoke юзерленда на хосте, boot smoke и pivot-root smoke в QEMU.
+- CI: сборка ядра и загрузчика, smoke юзерленда на хосте, boot/pivot/image-boot сцены в QEMU, selfhost-userland (юзерленд собирается в госте).
 - Бенчмарки против Linux в bench/userland-gauntlet.
 - Ядро собирает себя в госте QEMU, scripts/selfhost.sh.
 - silex.img собирается scripts/mkimage.sh и грузится в QEMU под OVMF (scripts/image-boot-smoke.sh); релизный job в CI публикует образ по тегу v*.
@@ -38,12 +38,16 @@
 
 ## Веха 4. init из конфига
 
-- aetheris читает /etc/init.conf: список сервисов и аргументы, throttle перезапуска уже есть.
+- aetheris читает /etc/init.conf: строка `name: /path args...`, '#' и пустые строки пропускаются, максимум 4 сервиса и 4 слова на сервис. Супервизор растит всех, reapит через wait4(-1), рестартует с throttle 500 мс и останавливает сервис после 5 выходов быстрее 2 c — 'svc NAME stopped after 5 fast exits'.
+- Без конфига — дефолтный сервис console: /bin/sh -i, старое поведение сохранено. Код init про конкретные сервисы ничего не знает: шелл приходит из конфига.
+- Хост-smoke: aetheris initconf-test PATH (scripts/test-initconf.sh — парс и одноразовый запуск сервисов). Гостевая проверка в image-boot: greeter и fastfail дожимают throttle до остановки, exit консоли респавнится, перезапущенный шелл отвечает RESPAWN_OK.
 - Готовность: шелл запускается из конфига, код init про конкретные сервисы ничего не знает.
 
 ## Веха 5. Самосборка юзерленда
 
-- cargo в госте уже есть, ядро им собирает себя. Следующий шаг: kurogane, dashell и apis собираются внутри Silex и проходят smoke в госте.
+- scripts/selfhost-userland.sh: rustc + cargo + rust-lld + none-std в initramfs (linux-gnu std не возим — он нужен только под glibc-таргет), userland-исходники на /src. В госте cargo build --offline собирает kurogane, dashell, apis и aetheris — rc=0, kurogane за ~14 c.
+- Собранные в госте бинарники проходят smoke там же: dashell -c echo SELFHOST_DASHELL_OK, apis uname -r → 7.3.6-ferrite, aetheris --smoke → smoke ok. glibc-нативность подтверждена в деле: rustc и cargo — динамические glibc-бинарники, ядро грузит их нативно (PT_INTERP + /lib64/ld-linux, TLS через CLONE_SETTLS и robust futex уже на месте — 218, 273/274, 318, arch_prctl 158).
+- CI job selfhost-userland гоняет сборку на каждый пуш.
 - Готовность: boot smoke гоняет юзерленд, собранный в госте.
 
 ## Веха 6. Документация
