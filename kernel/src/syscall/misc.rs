@@ -36,6 +36,27 @@ pub fn sys_setdomainname(name: u64, len: usize) -> R {
     Ok(0)
 }
 
+pub fn sys_syslog(action: i32, buf: u64, len: usize) -> R {
+    match action {
+        2 | 3 | 4 | 8 => {
+            if current().proc.euid() != 0 { return Err(EPERM) }
+            match action {
+                2 => { crate::console::kmsg_take(true); Ok(0) }
+                3 | 4 => {
+                    let data = crate::console::kmsg_take(action == 4);
+                    let n = data.len().min(len);
+                    uaccess::copy_to_user(buf, &data[..n])?;
+                    Ok(n as i64)
+                }
+                _ => Ok(0),
+            }
+        }
+        9 => Ok(crate::console::kmsg_capacity() as i64),
+        10 => Ok(crate::console::kmsg_size() as i64),
+        _ => Err(EINVAL),
+    }
+}
+
 fn ts(ns: u64) -> [i64; 2] { [(ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64] }
 
 pub fn clock_ns(clk: i32) -> KResult<u64> {

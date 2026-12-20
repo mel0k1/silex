@@ -162,6 +162,44 @@ pub fn kmsg_snapshot() -> alloc::vec::Vec<u8> {
 
 
 
+pub fn kmsg_take(clear: bool) -> alloc::vec::Vec<u8> {
+    if !RING_READY.load(Ordering::Acquire) { return alloc::vec::Vec::new(); }
+    let _g = LOCK.lock();
+    let mut out = alloc::vec::Vec::new();
+    unsafe {
+        let r = &mut *ring_ptr();
+        if r.magic != RING_MAGIC {
+            if clear { r.write_pos = 0; r.total_len = 0; }
+            return out;
+        }
+        if r.total_len > 0 {
+            let valid = (r.total_len as usize).min(RING_DATA_LEN);
+            let end = (r.write_pos as usize) % RING_DATA_LEN;
+            let start = (end + RING_DATA_LEN - valid) % RING_DATA_LEN;
+            out.reserve(valid);
+            for i in 0..valid {
+                out.push(r.data[(start + i) % RING_DATA_LEN]);
+            }
+        }
+        if clear {
+            r.write_pos = 0;
+            r.total_len = 0;
+        }
+    }
+    out
+}
+
+pub fn kmsg_size() -> u64 {
+    if !RING_READY.load(Ordering::Acquire) { return 0 }
+    let _g = LOCK.lock();
+    let r = unsafe { &*ring_ptr() };
+    if r.magic != RING_MAGIC { 0 } else { r.total_len.min(RING_DATA_LEN as u64) }
+}
+
+pub fn kmsg_capacity() -> u64 {
+    RING_DATA_LEN as u64
+}
+
 pub fn kmsg_line(cursor: u64, out: &mut [u8]) -> Option<(u64, usize)> {
     if !RING_READY.load(Ordering::Acquire) { return None }
     let _g = LOCK.try_lock()?;

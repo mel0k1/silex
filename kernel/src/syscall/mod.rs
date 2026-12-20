@@ -212,6 +212,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         100 => sys_times(f.rdi),
         101 => task::ptrace::sys_ptrace(f.rdi, i(f.rsi), f.rdx, f.r10),
         102 => Ok(task::current().proc.user_ns().from_kuid(task::current().proc.creds().uid) as i64),
+        103 => sys_syslog(i(f.rdi), f.rsi, f.rdx as usize),
         104 => Ok(task::current().proc.user_ns().from_kgid(task::current().proc.creds().gid) as i64),
         105 => sys_setresuid(f.rdi as u32, f.rdi as u32, f.rdi as u32),
         106 => sys_setresgid(f.rdi as u32, f.rdi as u32, f.rdi as u32),
