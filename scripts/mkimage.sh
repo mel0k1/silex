@@ -71,6 +71,14 @@ for a in cat ls ps pidof netcat wget poweroff reboot echo env cp free grep head 
     ln -s apis "$ROOT_SRC/bin/$a"
 done
 printf 'silex\n' > "$ROOT_SRC/etc/hostname"
+# init services: the shell comes from the config, aetheris knows nothing
+# about specific services; greeter/fastfail exercise the respawn throttle.
+cat > "$ROOT_SRC/etc/init.conf" <<'EOF'
+# silex init services: name: /path args...
+console: /bin/sh -i
+greeter: /bin/apis echo AETHERIS_GREETER_OK
+fastfail: /bin/apis true
+EOF
 ROOT="$WORK/root.img"
 truncate -s $((ROOT_SECTORS * 512)) "$ROOT"
 "$MKE2FS" -q -F -O extents,^has_journal,^metadata_csum -d "$ROOT_SRC" "$ROOT"

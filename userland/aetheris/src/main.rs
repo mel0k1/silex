@@ -14,6 +14,326 @@ use kurogane::time::{self, Timespec};
 
 mod dns_cache;
 
+/// /etc/init.conf service table: one `name: /path arg arg` line per service,
+/// '#' comments and blank lines ignored.
+const MAX_SERVICES: usize = 4;
+const MAX_WORDS: usize = 4; // path + up to 3 args
+const WORD_MAX: usize = 31;
+const NAME_MAX: usize = 15;
+const THROTTLE_MS: u64 = 500;
+const FAST_EXIT_SECS: u64 = 2;
+const MAX_FAST_EXITS: usize = 5;
+
+#[derive(Clone, Copy)]
+struct Service {
+    name: [u8; NAME_MAX],
+    name_len: usize,
+    argv: [[u8; WORD_MAX]; MAX_WORDS],
+    argc: usize,
+    pid: i32,
+    running: bool,
+    start_sec: u64,
+    fast_exits: usize,
+    stopped: bool,
+}
+
+impl Service {
+    const fn new() -> Self {
+        Service {
+            name: [0; NAME_MAX],
+            name_len: 0,
+            argv: [[0; WORD_MAX]; MAX_WORDS],
+            argc: 0,
+            pid: -1,
+            running: false,
+            start_sec: 0,
+            fast_exits: 0,
+            stopped: false,
+        }
+    }
+
+    fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+
+    fn set_word(&mut self, i: usize, w: &[u8]) -> bool {
+        if w.is_empty() || w.len() > WORD_MAX || i >= MAX_WORDS {
+            return false;
+        }
+        self.argv[i][..w.len()].copy_from_slice(w);
+        true
+    }
+}
+
+fn trim_ws(mut l: &[u8]) -> &[u8] {
+    while let Some(&c) = l.first() {
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\0' {
+            l = &l[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&c) = l.last() {
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\0' {
+            l = &l[..l.len() - 1];
+        } else {
+            break;
+        }
+    }
+    l
+}
+
+fn parse_service_line(line: &[u8], svc: &mut Service) -> bool {
+    let l = trim_ws(line);
+    if l.is_empty() || l[0] == b'#' {
+        return false;
+    }
+    let colon = match l.iter().position(|&c| c == b':') {
+        Some(p) => p,
+        None => return false,
+    };
+    let name = trim_ws(&l[..colon]);
+    if name.is_empty() || name.len() > NAME_MAX {
+        return false;
+    }
+    let rest = trim_ws(&l[colon + 1..]);
+    if rest.is_empty() {
+        return false;
+    }
+    *svc = Service::new();
+    svc.name_len = name.len();
+    svc.name[..name.len()].copy_from_slice(name);
+    let mut word_start = None;
+    let mut wi = 0usize;
+    for (idx, &c) in rest.iter().chain(core::iter::once(&b' ')).enumerate() {
+        if c == b' ' || c == b'\t' {
+            if let Some(s) = word_start {
+                if !svc.set_word(wi, &rest[s..idx]) {
+                    return false;
+                }
+                wi += 1;
+                word_start = None;
+                if wi > MAX_WORDS {
+                    return false;
+                }
+            }
+        } else if word_start.is_none() {
+            word_start = Some(idx);
+        }
+    }
+    svc.argc = wi;
+    wi > 0
+}
+
+fn parse_services(buf: &[u8], out: &mut [Service; MAX_SERVICES]) -> usize {
+    let mut n = 0;
+    let mut start = 0;
+    for i in 0..=buf.len() {
+        if i == buf.len() || buf[i] == b'\n' {
+            if parse_service_line(&buf[start..i], &mut out[n]) {
+                n += 1;
+                if n == MAX_SERVICES {
+                    break;
+                }
+            }
+            start = i + 1;
+        }
+    }
+    n
+}
+
+fn mono_sec() -> u64 {
+    match time::clock_gettime(1) {
+        Ok(ts) => ts.sec as u64,
+        Err(_) => 0,
+    }
+}
+
+fn log_svc(prefix: &[u8], s: &Service, suffix: &[u8]) {
+    let _ = io::write(io::STDOUT, prefix);
+    let _ = io::write(io::STDOUT, s.name());
+    let _ = io::write(io::STDOUT, suffix);
+}
+
+fn spawn_service(s: &mut Service) {
+    match unsafe { process::fork() } {
+        Ok(0) => {
+            let mut argv: [*const u8; MAX_WORDS + 1] = [core::ptr::null(); MAX_WORDS + 1];
+            for i in 0..s.argc {
+                argv[i] = s.argv[i].as_ptr();
+            }
+            let e0 = b"HOME=/\0";
+            let e1 = b"TERM=linux\0";
+            let e2 = b"PATH=/bin\0";
+            let envp: [*const u8; 4] = [e0.as_ptr(), e1.as_ptr(), e2.as_ptr(), core::ptr::null()];
+            let plen = s.argv[0].iter().position(|&c| c == 0).unwrap_or(WORD_MAX);
+            let mut path = [0u8; WORD_MAX + 1];
+            path[..plen].copy_from_slice(&s.argv[0][..plen]);
+            unsafe { process::execve(&path[..plen + 1], &argv, &envp) }.ok();
+            let _ = io::write(io::STDERR, b"aetheris: svc exec fail\n");
+            process::exit(127)
+        }
+        Ok(p) => {
+            s.pid = p as i32;
+            s.running = true;
+            s.start_sec = mono_sec();
+            log_svc(b"aetheris: svc ", s, b" started\n");
+        }
+        Err(_) => {
+            log_svc(b"aetheris: svc ", s, b" fork failed\n");
+            s.running = false;
+        }
+    }
+}
+
+/// PID1 service supervisor: spawn every /etc/init.conf service, reap children,
+/// respawn with a throttle, stop a service after MAX_FAST_EXITS fast crashes.
+fn services_loop() -> ! {
+    let mut buf = [0u8; 2048];
+    let mut svcs = [Service::new(); MAX_SERVICES];
+    let mut nsvc = 0usize;
+    match io::open(b"/etc/init.conf\0", io::O_RDONLY, 0) {
+        Ok(fd) => {
+            let n = io::read(fd, &mut buf).unwrap_or(0);
+            let _ = io::close(fd);
+            nsvc = parse_services(&buf[..n], &mut svcs);
+        }
+        Err(_) => {}
+    }
+    if nsvc == 0 {
+        svcs[0] = Service::new();
+        svcs[0].set_word(0, b"/bin/sh");
+        svcs[0].set_word(1, b"-i");
+        svcs[0].argc = 2;
+        svcs[0].name_len = 7;
+        svcs[0].name[..7].copy_from_slice(b"console");
+        nsvc = 1;
+        let _ = io::write(io::STDOUT, b"aetheris: no /etc/init.conf, default console\n");
+    }
+    print_num(b"aetheris: init.conf: ", nsvc as u64, b" services\n");
+    for s in svcs[..nsvc].iter_mut() {
+        spawn_service(s);
+    }
+    loop {
+        for s in svcs[..nsvc].iter_mut() {
+            if !s.running && !s.stopped {
+                time::nanosleep(&Timespec::from_millis(THROTTLE_MS)).ok();
+                spawn_service(s);
+            }
+        }
+        match process::wait4(-1, 0) {
+            Ok((wp, _)) => {
+                let mut hit = None;
+                for (i, s) in svcs[..nsvc].iter().enumerate() {
+                    if s.pid == wp as i32 {
+                        hit = Some(i);
+                    }
+                }
+                let Some(i) = hit else { continue };
+                let s = &mut svcs[i];
+                s.running = false;
+                s.pid = -1;
+                if mono_sec().saturating_sub(s.start_sec) < FAST_EXIT_SECS {
+                    s.fast_exits += 1;
+                }
+                if s.fast_exits >= MAX_FAST_EXITS {
+                    s.stopped = true;
+                    log_svc(b"aetheris: svc ", s, b" stopped after 5 fast exits\n");
+                    continue;
+                }
+                log_svc(b"aetheris: svc ", s, b" exited, respawning\n");
+            }
+            Err(e) if e.0 == 4 => continue,
+            Err(_) => {
+                time::nanosleep(&Timespec::from_millis(1000)).ok();
+            }
+        }
+    }
+}
+
+/// Host-side smoke: parse a config and run every service once, no supervisor.
+fn initconf_test(args: &Args) -> ! {
+    let mut path = [0u8; 128];
+    let plen = match arg_after(args, b"initconf-test") {
+        Some(v) if v.len() < 127 => {
+            path[..v.len()].copy_from_slice(v);
+            v.len()
+        }
+        _ => {
+            let d = b"/etc/init.conf";
+            path[..d.len()].copy_from_slice(d);
+            d.len()
+        }
+    };
+    path[plen] = 0;
+    let mut buf = [0u8; 2048];
+    let mut svcs = [Service::new(); MAX_SERVICES];
+    let nsvc = match io::open(&path[..plen + 1], io::O_RDONLY, 0) {
+        Ok(fd) => {
+            let n = io::read(fd, &mut buf).unwrap_or(0);
+            let _ = io::close(fd);
+            parse_services(&buf[..n], &mut svcs)
+        }
+        Err(_) => 0,
+    };
+    if nsvc == 0 {
+        fail(b"initconf: no services parsed");
+    }
+    for s in svcs[..nsvc].iter() {
+        let _ = io::write(io::STDOUT, b"svc ");
+        let _ = io::write(io::STDOUT, s.name());
+        let _ = io::write(io::STDOUT, b" -> ");
+        let _ = io::write(io::STDOUT, &s.argv[0][..s.argv[0].iter().position(|&c| c == 0).unwrap_or(0)]);
+        let _ = io::write(io::STDOUT, b"\n");
+    }
+    let mut alive = 0usize;
+    for s in svcs[..nsvc].iter() {
+        match unsafe { process::fork() } {
+            Ok(0) => {
+                let mut argv: [*const u8; MAX_WORDS + 1] = [core::ptr::null(); MAX_WORDS + 1];
+                for i in 0..s.argc {
+                    argv[i] = s.argv[i].as_ptr();
+                }
+                let envp: [*const u8; 1] = [core::ptr::null()];
+                let plen = s.argv[0].iter().position(|&c| c == 0).unwrap_or(WORD_MAX);
+                let mut path = [0u8; WORD_MAX + 1];
+                path[..plen].copy_from_slice(&s.argv[0][..plen]);
+                unsafe { process::execve(&path[..plen + 1], &argv, &envp) }.ok();
+                process::exit(127)
+            }
+            Ok(_) => alive += 1,
+            Err(_) => {}
+        }
+    }
+    let mut reaped = 0usize;
+    while reaped < alive {
+        match process::wait4(-1, 0) {
+            Ok((_, st)) => {
+                reaped += 1;
+                print_num(b"rc ", process::exit_code(st) as u64, b"\n");
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = io::write(io::STDOUT, b"initconf ok\n");
+    process::exit(0)
+}
+
+/// Value of the argument following `key`, if any.
+fn arg_after<'a>(args: &'a Args, key: &[u8]) -> Option<&'a [u8]> {
+    let argc = args.argc();
+    let mut i = 1;
+    while i < argc {
+        if let Some(a) = unsafe { args.arg(i) } {
+            if a == key {
+                return unsafe { args.arg(i + 1) };
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 global_asm!(
     ".globl _start",
     "_start:",
@@ -55,6 +375,9 @@ fn rust_main() -> ! {
     }
     if unsafe { args.has(b"--init-test") } {
         init_test();
+    }
+    if unsafe { args.has(b"initconf-test") } {
+        initconf_test(&args);
     }
     if unsafe { args.has(b"dnscache-test") } {
         dns_cache::run(dns_cache::TEST_PORT, upstream_arg(&args));
@@ -176,7 +499,7 @@ fn init_main() -> ! {
         flush_delay();
         process::exit(0)
     }
-    shell_loop()
+    services_loop()
 }
 
 fn power_signals() {
@@ -274,6 +597,9 @@ fn start_dnscache() {
     }
 }
 
+/// Legacy single-shell loop kept as the default-console reference; the config
+/// supervisor in services_loop covers the same case via /etc/init.conf.
+#[allow(dead_code)]
 fn shell_loop() -> ! {
     let shell = b"/bin/sh\0";
     let a0 = b"sh\0";

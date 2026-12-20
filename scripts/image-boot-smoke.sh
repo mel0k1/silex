@@ -1,7 +1,7 @@
 #!/bin/bash
 # Boot silex.img under OVMF: UEFI -> loader -> kernel mounts the ext4 root
-# partition -> init2 (dashell) as PID1 from disk. Greps the serial log for the
-# loader, kernel and userland markers.
+# partition -> aetheris as PID1 reads /etc/init.conf and supervises services
+# (console shell from config, respawn + throttle). Greps the serial log.
 set -u
 cd "$(dirname "$0")/.."
 R="$PWD"
@@ -16,6 +16,9 @@ CODE="$OVMFDIR/OVMF_CODE_4M.fd"
 TIMEOUT="${TIMEOUT:-420}"
 SMP="${SMP:-2}"
 MEM="${MEM:-1024}"
+HOSTBIN="${HOSTBIN:-/home/z/my-project/.toolchain/host-tools/bin}"
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HOSTBIN/../usr/lib/x86_64-linux-gnu:$HOSTBIN/../lib/x86_64-linux-gnu"
+QEMU="${QEMU:-$(command -v qemu-system-x86_64 || echo "$HOSTBIN/qemu-system-x86_64")}"
 DIR=$(mktemp -d /tmp/silex-imgboot.XXXXXX)
 trap 'rm -rf "$DIR"' EXIT
 cp "${OVMFDIR}/OVMF_VARS_4M.fd" "$DIR/vars.fd" 2>/dev/null || cp "${OVMFDIR}/OVMF_VARS.fd" "$DIR/vars.fd"
@@ -29,8 +32,8 @@ rc=0
         i=$((i + 1))
     done
     sleep 2
-    printf 'version\nuname -r\ncat /proc/version\necho IMAGE_BOOT_OK\nls /bin | head -n 3\npoweroff -f\n'
-) | timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
+    printf 'echo CONF_SHELL_OK\nversion\nexit\necho RESPAWN_OK\nuname -r\ncat /proc/version\nsleep 12\npoweroff -f\n'
+) | timeout -s KILL "$TIMEOUT" "$QEMU" \
     -machine q35 -accel tcg -cpu max -smp "$SMP" -m "$MEM" \
     -drive "if=pflash,format=raw,readonly=on,file=$CODE" \
     -drive "if=pflash,format=raw,file=$DIR/vars.fd" \
@@ -44,11 +47,19 @@ cat "$LOG"
 echo "image-boot qemu rc=$rc"
 
 fail=0
+# serial lines from concurrent services interleave, so greps match on stable
+# suffixes and counts rather than full line prefixes
 grep -qF 'booting ferrite via its PVH entry' "$LOG" || { echo "FAIL: loader did not read kernel from ESP" >&2; fail=1; }
 grep -qF 'ferrite: mounted root /dev/nvme0n1p2 (ext4)' "$LOG" || { echo "FAIL: kernel did not mount ext4 root partition" >&2; fail=1; }
-grep -q 'dashell 0.1.0' "$LOG" || { echo "FAIL: dashell init2 did not run from disk root" >&2; fail=1; }
+grep -qF 'init.conf: 3 services' "$LOG" || { echo "FAIL: init.conf service table" >&2; fail=1; }
+[ "$(grep -ac 'greeter started' "$LOG")" -ge 1 ] || { echo "FAIL: greeter service start" >&2; fail=1; }
+[ "$(grep -ac '^AETHERIS_GREETER_OK' "$LOG")" -ge 1 ] || { echo "FAIL: greeter service stdout" >&2; fail=1; }
+[ "$(grep -ac 'stopped after 5 fast exits' "$LOG")" -ge 2 ] || { echo "FAIL: fast-exit services never stopped (throttle)" >&2; fail=1; }
+grep -q '^CONF_SHELL_OK' "$LOG" || { echo "FAIL: shell from init.conf config" >&2; fail=1; }
+grep -qF 'console exited, respawning' "$LOG" || { echo "FAIL: console respawn after exit" >&2; fail=1; }
+grep -q '^RESPAWN_OK' "$LOG" || { echo "FAIL: respawned console answered" >&2; fail=1; }
+grep -q 'dashell 0.1.0' "$LOG" || { echo "FAIL: dashell did not run" >&2; fail=1; }
 grep -qF 'Linux version 7.3.6-ferrite' "$LOG" || { echo "FAIL: /proc/version missing" >&2; fail=1; }
 grep -qE '^7\.3\.6-ferrite[[:space:]]*$' "$LOG" || { echo "FAIL: uname -r from disk root" >&2; fail=1; }
-grep -q '^IMAGE_BOOT_OK' "$LOG" || { echo "FAIL: image boot echo" >&2; fail=1; }
 
 if [ "$fail" = 0 ]; then echo "IMAGE BOOT OK"; else echo "IMAGE BOOT FAILED"; exit 1; fi
