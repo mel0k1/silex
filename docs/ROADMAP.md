@@ -52,9 +52,27 @@
 
 ## Веха 6. Документация
 
-- Таблица системных вызовов kurogane с номерами Linux ABI.
-- Гайд по скриптам dashell: синтаксис и отличия от POSIX sh.
-- docs/ARCHITECTURE.md дополняется boot-путём Silex и устройством юзерленда.
+- docs/SYSCALLS.md - таблица всех 63 nr-обёрток kurogane с номерами Linux ABI, функциями по модулям и обработчиками ядра (fast-path и inline-обработчики помечены), плюс список из 184 номеров, обработанных ядром без обёртки - путь чужих glibc/musl-бинарников. Документ регенерируется scripts/gen-syscalls-doc.py из sys.rs, модулей kurogane и dispatch ядра; генератор валидирует: каждый nr-номер обязан быть в dispatch, иначе падает.
+- docs/DASHELL.md - гайд: режимы (интерактив, -c, -i, скрипт из файла), синтаксис (пайпы, &&/||, редиректы, heredoc, фон), подстановки $VAR/$? и кавычки, 13 builtins, операторы test/[, задания и ^Z, raw-редактор с историей и Tab-дополнением, отличия от POSIX sh - без if/for/функций, command substitution, глобов и арифметики; $VAR в двойных кавычках не раскрывается.
+- docs/ARCHITECTURE.md дополнен Silex-частями: boot-путь (initramfs-PVH, pivot на ext4 NVMe, SLIRP-сеть, OVMF+loader для silex.img, selfhost ядра и юзерленда) и устройство юзерленда (kurogane как libc, dashell, apis, aetheris, чужие glibc-бинарники и getaddrinfo-шим).
+- README.md приведён к текущему CI (10 джоб: хост-смоуки, boot/shell/netboot/dns-shim/pivot/image-boot/selfhost-userland/release), добавлен image-путь mkimage.sh/image-boot-smoke.sh и ссылки на новые доки.
+- Готовность: новичок по README и docs собирает ядро, грузит silex-boot --test или silex.img под OVMF и попадает в dashell; документация регенерируется из кода, а не пишется руками.
+
+## Веха 7. AHCI
+
+- Ядро умеет NVMe, SATA-контроллеры (AHCI) не покрыты. Добавить драйвер: PCI-enum класса 0106, init HBA и портов, command list/table с FIS, read/write/flush через blk-интерфейс по образцу nvme, write-fence для целостности jbd2.
+- Гость QEMU с ich9-ahci (q35): GPT и ext4 уже на месте, цель - pivot-сцена и image-boot с SATA-диском вместо NVMe.
+- Готовность: silex.img грузится с SATA-диска в QEMU, smoke-сцена в CI.
+
+## Веха 8. Гипервизор для драйверов (Shizoley)
+
+Идея: тяжёлые GPU-драйверы (amdgpu) не портируются в no_std-ядро напрямую. Вместо порта - перенести гипервизор VT-x из mel0k1/Shizoley (kernel/src/vmx.rs, около 2000 строк Rust: VMCS-сетап с MSR-фиксами, EPT с 2 MiB-страницами, invept/invvpid, preempt timer, posted interrupts с PIR/vAPIC, эмуляция rdmsr/wrmsr) и запускать под ним минимального гостя Linux, в котором работает только amdgpu и ничего больше.
+
+- Гипервизор прикрепляется где-то в ядре как модуль: PCI-устройство отделяется от хоста (механизм PCI_BLOCKLIST уже есть), BAR-ы гостю пробрасываются через guest_mmio_map, прерывания через guest_pi/posted interrupts, устройства - через guest_device_attach/detach; управление гостем (guest_create, guest_map, guest_mode, vcpu_run) идёт из Silex-ядра.
+- Гость: bzImage + initramfs из одного init и модуля amdgpu, консоль через порт-IO exits в serial Silex; остальной Linux-мир не нужен.
+- Взаимодействие хост-гость: execbuf-подобные запросы в гостя через общую память, готовый кадр обратно через разделяемый scanout-буфер; TCG в QEMU 8.2+ умеет VMX, так что smoke без KVM возможен.
+- Первый шаг: vendor vmx.rs в Silex-ядро, адаптировать зависимости Paparaci (caps, task, memory, interrupts) на Silex (klog, task, mm, irq), гость грузится в long mode и отвечает по serial.
+- Готовность: гость-линукс в QEMU видит GPU через amdgpu, Silex получает кадр через гостя.
 
 ## Правила
 
