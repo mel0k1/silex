@@ -9,12 +9,12 @@
 - CI: сборка ядра и загрузчика, smoke юзерленда на хосте, boot smoke и pivot-root smoke в QEMU.
 - Бенчмарки против Linux в bench/userland-gauntlet.
 - Ядро собирает себя в госте QEMU, scripts/selfhost.sh.
-- Тегов и релизов нет, дисковый корень существует только внутри smoke-скрипта.
+- silex.img собирается scripts/mkimage.sh и грузится в QEMU под OVMF (scripts/image-boot-smoke.sh); релизный job в CI публикует образ по тегу v*.
 
 ## Веха 1. Паритет юзерленда
 
 - dashell: операторы && и ||, heredoc, встроенные test и [, задания jobs/fg/bg и wait со стопом по ^Z — сделаны. Дальше: мелкий POSIX-паритет по мере надобности.
-- apis: ln, chmod, date, sleep, sort, uniq, df, du, find, xargs, kill, pidof и netcat (TCP-клиент и -l по kurogane::net) сделаны, каждый со smoke-строкой в CI.
+- apis: ln, chmod, date, sleep, sort, uniq, df, du, find, xargs, kill, pidof, netcat (TCP-клиент и -l по kurogane::net), wget, uname и dmesg (чтение кольца лога ядра через /proc/kmsg и syslog(2)) сделаны, каждый со smoke-строкой в CI.
 - kurogane: mmap и brk, munmap, poll и select, флаги у pipe2; попутно добавились link, symlink, readlink, chmod, statfs и kill. Сетевой слой готов: socket, bind, listen, accept, connect, send/recv с адресами, socketpair, shutdown, sockopt, sockaddr-структуры и inet_pton/ntop; nettest гоняет TCP/UDP loopback на хосте и в госте.
 - Готовность: новые функции прикрыты хост-тестами, сцены scripts/silex-boot.sh растут вместе с кодом.
 
@@ -30,9 +30,11 @@
 
 ## Веха 3. Релизы и образ диска
 
-- Скрипт сборки silex.img: GPT, ESP с loader.efi, ext4-раздел с aetheris, dashell и apis. pivot-root smoke уже гоняет этот набор, остаётся упаковать.
-- Релизный job в CI по тегу, артефакты в GitHub Releases, версия в /proc/version.
-- Готовность: образ по тегу v0.1 грузится на железе с UEFI.
+- scripts/mkimage.sh собирает silex.img: GPT, ESP с loader.efi (\EFI\BOOT\BOOTX64.EFI), ядром и cmdline в \EFI\ferrite, ext4-раздел с aetheris, dashell и apis — сделано. Без root: FAT и ext4 собираются отдельными файлами и вкатываются dd на свои офсеты; mke2fs -d требует явного extents (иначе ядро отвечает EOPNOTSUPP на legacy-иноды).
+- Сцена scripts/image-boot-smoke.sh грузит образ под OVMF: loader читает ядро с ESP по PVH, ядро монтирует /dev/nvme0n1p2 (GPT-партиции в blk::scan_partitions), aetheris как init, shell с диска — CI job image-boot гоняет её на каждый пуш.
+- Релизный job по тегу v*: пересобирает образ, прогоняет boot-check и публикует silex.img в GitHub Releases.
+- Версия в /proc/version несёт git-хеш сборки (FERRITE_GIT_HASH в build.rs).
+- Готовность: образ грузится в QEMU под OVMF; загрузка на железе с UEFI — проверка к тегу v0.1.
 
 ## Веха 4. init из конфига
 
@@ -54,4 +56,4 @@
 
 - Артефакты сборки в git не попадают, target/ игнорируется целиком.
 - Фича юзерленда идёт со smoke-тестом, который запускается на Linux-хосте.
-- Чужие статические бинарники остаются рабочим путём: kurogane целится в Linux syscall ABI, не в совместимость с glibc.
+- Роли зафиксированы: kurogane — libc для своих утилит (apis, dashell, aetheris), glibc — слой для чужого софта. Ядро с Linux ABI (208 syscall-ов в dispatch) и getaddrinfo-шимом тянет и статические, и динамические glibc-бинарники: для последних нужен PT_INTERP в execve (уже есть), TLS через CLONE_SETTLS, robust futex и getrandom; glibc кладётся на гостевой диск, kurogane из юзерленда не уходит.
