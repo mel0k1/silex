@@ -22,8 +22,8 @@ elif [ -x /home/z/my-project/.toolchain/host-tools/usr/bin/busybox ]; then BB=/h
 elif [ -x "$R/build/guest-cache/root/bin/busybox" ]; then BB="$R/build/guest-cache/root/bin/busybox"
 else echo "busybox not found" >&2; exit 1; fi
 
-[ -x "$KERNEL" ] || { source /home/z/my-project/scripts/rust-env.sh 2>/dev/null || true; cargo build -q --release --offline; }
-[ -f "$LOADER" ] || (cd loader && cargo build -q --release --offline)
+[ -x "$KERNEL" ] || { source /home/z/my-project/scripts/rust-env.sh 2>/dev/null || true; cargo build -q --release; }
+[ -f "$LOADER" ] || (cd loader && cargo build -q --release)
 
 # 1. initramfs: busybox + guest kernel/initrd for the shizoley guest boot
 GUEST_BZ="${GUEST_BZ:-build/guest/bzImage}"
