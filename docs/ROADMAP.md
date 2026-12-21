@@ -65,15 +65,16 @@
 - Работает: IDENTIFY DEVICE (ёмкость из слов 60-61 LBA28 и 100-103 LBA48), регистрация sda/sdb через blk::register_named, READ/WRITE DMA EXT с bounce-буфером, GPT-скан партиций поверх AHCI, flush = ATA FLUSH CACHE EXT, write-fence через write_blocks_fua (default blk-трея).
 - Сцена scripts/ahci-boot-smoke.sh: q35 + ich9-ahci + ide-hd, pivot_root в ext4 sda, dashell+apis с диска, dmesg/echo/cat/wc/ls/rm проверки - локально PASS; CI-job boot-ahci в .github/workflows/build.yml.
 
-## Веха 8. Гипервизор для драйверов (Shizoley)
+## Веха 8. Гипервизор для драйверов (Shizoley) - в работе, шаг 1 done
 
 Идея: тяжёлые GPU-драйверы (amdgpu) не портируются в no_std-ядро напрямую. Вместо порта - перенести гипервизор VT-x из mel0k1/Shizoley (kernel/src/vmx.rs, около 2000 строк Rust: VMCS-сетап с MSR-фиксами, EPT с 2 MiB-страницами, invept/invvpid, preempt timer, posted interrupts с PIR/vAPIC, эмуляция rdmsr/wrmsr) и запускать под ним минимального гостя Linux, в котором работает только amdgpu и ничего больше.
 
 - Гипервизор прикрепляется где-то в ядре как модуль: PCI-устройство отделяется от хоста (механизм PCI_BLOCKLIST уже есть), BAR-ы гостю пробрасываются через guest_mmio_map, прерывания через guest_pi/posted interrupts, устройства - через guest_device_attach/detach; управление гостем (guest_create, guest_map, guest_mode, vcpu_run) идёт из Silex-ядра.
 - Гость: bzImage + initramfs из одного init и модуля amdgpu, консоль через порт-IO exits в serial Silex; остальной Linux-мир не нужен.
-- Взаимодействие хост-гость: execbuf-подобные запросы в гостя через общую память, готовый кадр обратно через разделяемый scanout-буфер; TCG в QEMU 8.2+ умеет VMX, так что smoke без KVM возможен.
-- Первый шаг: vendor vmx.rs в Silex-ядро, адаптировать зависимости Paparaci (caps, task, memory, interrupts) на Silex (klog, task, mm, irq), гость грузится в long mode и отвечает по serial.
-- Готовность: гость-линукс в QEMU видит GPU через amdgpu, Silex получает кадр через гостя.
+- Взаимодействие хост-гость: execbuf-подобные запросы в гостя через общую память, готовый кадр обратно через разделяемый scanout-буфер. ВАЖНО (проверено на QEMU 10.0.13): TCG в QEMU НЕ умеет VMX ни в 8.2+, ни в 10.x - "TCG doesn't support requested feature: CPUID.01H:ECX.vmx"; smoke возможен только с KVM или на железе с VT-x, в TCG-сцене ядро проверяет graceful-ветку probe.
+- Первый шаг (done): kernel/src/shizoley.rs - vmx.rs vendor'ен и адаптирован: caps->guest id, Paparaci memory->mm/frame (+shim alloc_frames_aligned через buddy order), task::Process->kthread-супервизор, uar-копии->ядровые буферы, iommu::Domain заглушен (Option<()>), spin::Once/Mutex->crate::sync + AtomicBool, added x86_64 crate для MSR/PhysFrame/Cr. PIO-выходы advance-rip в ядре (VM_EXIT_INSTRUCTION_LEN), vcpu_run принимает ядровой ctl-буфер (192B: flags/inj/err/len/rip/rsp/cr3/gprs). kmain: shizoley::init() + cmdline-флаг shizoley-test -> kthread selftest: guest_create(16), guest_mode (long mode), identity-map 1GiB 2MiB-листами, прошивка "mov dx,0x3f8; mov al,c; out" -> PIO exits -> SELFTEST PASS/FAIL -> power::poweroff. Гость стартует straight into long mode (apply_long_mode: IA-32e entry, CS 0xA09B, EFER 0x500).
+- Сцена scripts/shizoley-smoke.sh: mini-cpio (busybox /init), qemu q35, KVM-путь = полный selftest (PASS по "shizoley: SELFTEST PASS"), TCG-путь = graceful probe (PASS по "probe: not supported"), ядро само выключается. CI-job boot-shizoley. Регрессия: ahci-сцена PASS с тем же ядром.
+- Готовность: гость-линукс в QEMU видит GPU через amdgpu, Silex получает кадр через гостя. Следующие шаги: полный selftest на KVM/железе (в TCG недоступен), bzImage-загрузчик гостя, BAR-прокидка через pci::find_bdf (шим pci_mem_bar уже есть), iommu-домен, execbuf/scanout-канал.
 
 ## Правила
 

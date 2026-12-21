@@ -422,6 +422,23 @@ jobs:
       - name: ahci boot smoke
         run: TIMEOUT=300 scripts/ahci-boot-smoke.sh
 
+  boot-shizoley:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-11
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+      - name: install deps
+        run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 cpio busybox-static
+      - name: shizoley boot smoke
+        run: TIMEOUT=300 scripts/shizoley-smoke.sh
+
   image-boot:
     runs-on: ubuntu-latest
     steps:

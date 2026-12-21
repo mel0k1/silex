@@ -29,6 +29,7 @@ mod virtio;
 mod nv_rs;
 mod nvme;
 mod ahci;
+mod shizoley;
 mod pgo;
 mod prof;
 #[cfg(feature = "nvidia")]
@@ -168,6 +169,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     klog::stage(2, 5, "STORAGE, USB, NETWORK & AUDIO");
     nvme::init();
     ahci::init();
+    shizoley::init();
     usb::init();
     inet::init(bi.cmdline);
     sound::init();
@@ -225,6 +227,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     task::kthread::init();
     console::start_tx_kthread();
     usb::start_async_probe();
+    if bi.cmdline.split(' ').any(|a| a == "shizoley-test") {
+        task::kthread::spawn("shizoley-test", shizoley::selftest);
+    }
 
     let init_path: &[u8] = if let Some(p) = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")) {
         p.as_bytes()
