@@ -2550,7 +2550,23 @@ pub fn scanout_blit(handle: u64, fb_base: u64, fb_stride: u64, w: u64, h: u64) -
 /// command line. Reads the bzImage (and optional initrd) from the root fs,
 /// starts the guest in long mode and mirrors its serial log into the kernel
 /// log. Intended for real hardware or KVM hosts; in TCG qemu there is no VMX.
-pub fn guest_boot_kthread(image_path: &[u8], initrd_path: Option<Vec<u8>>, cmdline: Vec<u8>, poweroff_when_done: bool) {
+/// Find an AMD VGA-class device for automatic attach (vendor 0x1002).
+fn find_amd_vga() -> Option<(u8, u8, u8)> {
+    for bus in 0..=255u8 {
+        for dev in 0..32u8 {
+            for func in 0..8u8 {
+                if let Some(d) = crate::pci::find_bdf(bus, dev, func) {
+                    if d.vendor == 0x1002 && (d.class >> 8) & 0xFFFF == 0x0300 {
+                        return Some((bus, dev, func));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn guest_boot_kthread(image_path: &[u8], initrd_path: Option<Vec<u8>>, cmdline: Vec<u8>, poweroff_when_done: bool, attach: Option<u64>) {
     if !vmx_ready() {
         println!("shizoley: no VMX on this cpu — guest boot skipped");
         return;
@@ -2605,6 +2621,28 @@ pub fn guest_boot_kthread(image_path: &[u8], initrd_path: Option<Vec<u8>>, cmdli
         return;
     }
     let h = h as u64;
+    // resolve the device to hand to the guest: explicit sid or auto-detect
+    let sid = match attach {
+        Some(sid) if sid > 0 => Some(sid),
+        Some(_) | None => find_amd_vga().map(|(b, d, f)| ((b as u64) << 8) | ((d as u64) << 3) | f as u64),
+    };
+    match sid {
+        Some(sid) => {
+            if guest_device_attach(h, sid) == 0 {
+                for bar in 0..6u64 {
+                    let r = guest_mmio_map(h, sid, bar);
+                    if r == 0 {
+                        println!("shizoley: guest bar {} of {:02x}:{:02x}.{} mapped", bar, sid >> 8, (sid >> 3) & 0x1F, sid & 7);
+                    }
+                }
+                // MSI-X write-traps so guest vector programming re-routes
+                let _ = guest_msix_arm(h, sid, 0, 0, 0x1000);
+            } else {
+                println!("shizoley: guest device attach failed — booting guest without the card");
+            }
+        }
+        None => println!("shizoley: no AMD VGA device found — guest boots without a card"),
+    }
     let got = guest_bzimage_boot(h, &img, &cmdline, &initrd);
     if got == 0 {
         println!("shizoley: guest linux booting — first log lines above");

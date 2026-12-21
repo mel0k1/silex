@@ -20,3 +20,5 @@ third_party/smoltcp/Cargo.lock
 
 /userland/apis/target
 /userland/apis/apis
+silex.img
+silex.iso

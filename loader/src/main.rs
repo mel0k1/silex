@@ -29,6 +29,7 @@
 extern crate alloc;
 
 mod elf;
+mod iso;
 mod pvh;
 mod trampoline;
 
@@ -36,8 +37,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use uefi::boot::{self, AllocateType, MemoryType, OpenProtocolAttributes, OpenProtocolParams};
+use uefi::proto::Protocol as _;
 use uefi::mem::memory_map::MemoryMap;
 use uefi::prelude::*;
+use uefi::proto::media::block::BlockIO;
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, FileType};
 use uefi::proto::security::MemoryProtection;
@@ -106,6 +109,29 @@ fn load_options() -> Option<String> {
 
 
 
+/// Read a file from the boot CD itself: EDK2 firmware does not mount plain
+/// ISO9660, so walk the volume over every BlockIo handle that looks like a CD.
+fn iso_lookup(cpath: &CStr16) -> Option<Vec<u8>> {
+    let s = String::from(cpath);
+    let parts: alloc::vec::Vec<&str> = s
+        .trim_start_matches('\\')
+        .split('\\')
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let handles = boot::locate_handle_buffer(boot::SearchType::ByProtocol(&uefi::guid!("964e5b21-6459-11d2-8e39-00a0c969723b"))).ok()?;
+    println!("iso_lookup: {} block handles, path {:?}", handles.len(), parts);
+    for h in handles.iter() {
+        match iso::read_from_iso(*h, &parts) {
+            Some(d) => return Some(d),
+            None => println!("iso_lookup: handle has no matching file"),
+        }
+    }
+    None
+}
+
 fn prepare() -> Result<Prepared, String> {
     
     let boot_opts = load_options();
@@ -116,23 +142,37 @@ fn prepare() -> Result<Prepared, String> {
         .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\') && !n.contains(".."))
         .and_then(|n| uefi::CString16::try_from(alloc::format!("\\EFI\\ferrite\\{n}").as_str()).ok());
     let kpath: &CStr16 = custom_kpath.as_deref().unwrap_or(KERNEL_PATH);
-    let kernel = read_file(&mut root, kpath)?.ok_or_else(|| alloc::format!("{kpath} not found"))?;
+    let kernel = match read_file(&mut root, kpath) {
+        Ok(Some(d)) if !d.is_empty() => d,
+        _ => iso_lookup(kpath).ok_or_else(|| alloc::format!("{kpath} not found (esp and iso)"))?,
+    };
     println!("ferrite-loader: read {} ({} bytes)", kpath, kernel.len());
     
     
     let t = Timer::start();
     let mut initrd: Option<(&CStr16, Vec<u8>)> = None;
     for path in [INITRD_ZST_PATH, INITRD_GZ_PATH, INITRD_PATH] {
-        if let Some(d) = read_file(&mut root, path)? {
-            initrd = Some((path, d));
-            break;
+        match read_file(&mut root, path)? {
+            Some(d) if !d.is_empty() => {
+                initrd = Some((path, d));
+                break;
+            }
+            _ => {
+                if let Some(d) = iso_lookup(path) {
+                    initrd = Some((path, d));
+                    break;
+                }
+            }
         }
     }
     match &initrd {
         Some((path, d)) => println!("ferrite-loader: read {} ({} bytes) {}", path, d.len(), t.rate(d.len())),
         None => println!("ferrite-loader: warning: no initramfs found, booting without an initramfs"),
     }
-    let cmdline_file = read_file(&mut root, CMDLINE_PATH)?;
+    let cmdline_file = match read_file(&mut root, CMDLINE_PATH)? {
+        Some(d) if !d.is_empty() => Some(d),
+        _ => iso_lookup(CMDLINE_PATH),
+    };
     if cmdline_file.is_none() { println!("ferrite-loader: warning: {} not found, empty cmdline", CMDLINE_PATH) }
     drop(root);
     drop(sfs);

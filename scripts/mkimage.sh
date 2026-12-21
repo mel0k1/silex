@@ -35,11 +35,11 @@ command -v mcopy >/dev/null 2>&1 || true
 ESP_START=2048
 ESP_SECTORS=131072     # 64 MiB: keeps the FAT32 cluster count above the 65525 minimum
 ROOT_START=$((ESP_START + ESP_SECTORS))
-ROOT_SECTORS=131072    # 64 MiB
+ROOT_SECTORS=196608    # 96 MiB: holds the userland plus the shizoley guest images
 
 # 1. GPT layout
 IMG="$WORK/silex.img"
-truncate -s 160M "$IMG"
+truncate -s 224M "$IMG"
 "$SFDISK" -q "$IMG" <<EOF
 label: gpt
 unit: sectors
@@ -55,7 +55,11 @@ truncate -s $((ESP_SECTORS * 512)) "$ESP"
 "$MMD" -i "$ESP" ::/EFI ::/EFI/BOOT ::/EFI/ferrite
 "$MCOPY" -i "$ESP" "$LOADER" ::/EFI/BOOT/BOOTX64.EFI
 "$MCOPY" -i "$ESP" "$KERNEL" ::/EFI/ferrite/ferrite
-printf 'root=/dev/nvme0n1p2 init=/bin/aetheris console=ttyS0 shizoley-test\n' > "$WORK/cmdline.txt"
+GUEST_ARGS=""
+if [ -f "$R/build/guest/bzImage" ] && [ -f "$R/build/guest/initrd.img" ]; then
+    GUEST_ARGS="shizoley-guest=/boot/guest/bzImage shizoley-initrd=/boot/guest/initrd.img"
+fi
+printf 'root=/dev/nvme0n1p2 init=/bin/aetheris console=ttyS0 shizoley-test %s\n' "$GUEST_ARGS" > "$WORK/cmdline.txt"
 "$MCOPY" -i "$ESP" "$WORK/cmdline.txt" ::/EFI/ferrite/cmdline.txt
 
 # 3. ext4 root seeded from a host directory (same set the pivot smoke runs)
@@ -71,6 +75,12 @@ for a in cat ls ps pidof netcat wget poweroff reboot echo env cp free grep head 
     ln -s apis "$ROOT_SRC/bin/$a"
 done
 printf 'silex\n' > "$ROOT_SRC/etc/hostname"
+# shizoley guest linux images (built by scripts/mkguest-initramfs.sh)
+if [ -f "$R/build/guest/bzImage" ] && [ -f "$R/build/guest/initrd.img" ]; then
+    mkdir -p "$ROOT_SRC/boot/guest"
+    cp "$R/build/guest/bzImage" "$ROOT_SRC/boot/guest/bzImage"
+    cp "$R/build/guest/initrd.img" "$ROOT_SRC/boot/guest/initrd.img"
+fi
 # init services: the shell comes from the config, aetheris knows nothing
 # about specific services; greeter/fastfail exercise the respawn throttle.
 cat > "$ROOT_SRC/etc/init.conf" <<'EOF'

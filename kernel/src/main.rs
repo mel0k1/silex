@@ -242,7 +242,20 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             if gcmd.ends_with(b"\"") { gcmd.pop(); }
         }
         let done = bi.cmdline.split(' ').any(|a| a == "shizoley-poweroff");
-        task::kthread::spawn("shizoley-guest", move || shizoley::guest_boot_kthread(&ipath, irpath, gcmd, done));
+        let attach: Option<u64> = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("shizoley-attach=")).map(|v| {
+            if v == "auto" {
+                0 // 0 means auto-detect the AMD VGA device
+            } else {
+                // parse BB:DD.F
+                let hex = |t: &str| u64::from_str_radix(t, 16).unwrap_or(0);
+                let mut it = v.split(|c| c == ':' || c == '.');
+                let b = it.next().map(hex).unwrap_or(0);
+                let d = it.next().map(hex).unwrap_or(0);
+                let f = it.next().map(hex).unwrap_or(0);
+                (b << 8) | (d << 3) | f
+            }
+        });
+        task::kthread::spawn("shizoley-guest", move || shizoley::guest_boot_kthread(&ipath, irpath, gcmd, done, attach));
     }
 
     let init_path: &[u8] = if let Some(p) = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")) {

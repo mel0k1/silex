@@ -464,6 +464,29 @@ jobs:
       - name: build silex.img and boot it under OVMF
         run: TIMEOUT=600 scripts/image-boot-smoke.sh
 
+  iso-boot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-11
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-none, x86_64-unknown-uefi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            loader -> target
+      - name: install deps
+        run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 e2fsprogs dosfstools mtools ovmf fdisk
+      - name: build guest linux initramfs (alpine bzImage + amdgpu modules/firmware)
+        run: bash scripts/mkguest-initramfs.sh
+      - name: build silex.iso
+        run: bash scripts/mkiso.sh
+      - name: boot check the iso under OVMF
+        run: TIMEOUT=420 scripts/iso-boot-smoke.sh
+
   selfhost-userland:
     runs-on: ubuntu-latest
     steps:
@@ -483,7 +506,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [kernel, loader, userland, image-boot]
+    needs: [kernel, loader, userland, image-boot, iso-boot]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -504,11 +527,19 @@ jobs:
             userland/aetheris -> target
       - name: install deps
         run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 e2fsprogs dosfstools mtools ovmf fdisk
-      - name: build silex.img
-        run: bash scripts/mkimage.sh
-      - name: boot check before publishing
-        run: TIMEOUT=600 scripts/image-boot-smoke.sh
+      - name: build guest linux initramfs (alpine bzImage + amdgpu modules/firmware)
+        run: bash scripts/mkguest-initramfs.sh
+      - name: build silex.img (with guest images in the rootfs) and silex.iso (live)
+        run: |
+          bash scripts/mkimage.sh
+          bash scripts/mkiso.sh
+      - name: boot check both before publishing
+        run: |
+          TIMEOUT=600 scripts/image-boot-smoke.sh
+          TIMEOUT=420 scripts/iso-boot-smoke.sh
       - name: publish
         uses: softprops/action-gh-release@v2
         with:
-          files: silex.img
+          files: |
+            silex.img
+            silex.iso
