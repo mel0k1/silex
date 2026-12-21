@@ -436,6 +436,8 @@ jobs:
           workspaces: . -> target
       - name: install deps
         run: sudo apt-get update && sudo apt-get install --yes lld qemu-system-x86 cpio busybox-static
+      - name: enable kvm for the runner user
+        run: sudo chmod 0666 /dev/kvm || true
       - name: shizoley boot smoke
         run: TIMEOUT=300 scripts/shizoley-smoke.sh
 
