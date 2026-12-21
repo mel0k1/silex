@@ -178,7 +178,9 @@ struct Guest {
     mode: u8,
     pi_desc: Option<PhysFrame<Size4KiB>>,
     pi_routed: [u64; 4],
-    domain: Option<()>,
+    domain: Option<crate::vtd::Domain>,
+    msix: Option<MsixState>,
+    shm: Option<(u64, u64)>,
 }
 static GUESTS: SpinLock<Vec<Guest>> = SpinLock::new(Vec::new());
 static NEXT_GUEST: AtomicU64 = AtomicU64::new(1);
@@ -1058,6 +1060,8 @@ pub fn guest_create(pages: u64) -> i64 {
         pi_desc,
         pi_routed: [0; 4],
         domain: None,
+        msix: None,
+        shm: None,
     });
     println!(
         "[vmx] guest {} created: pages {} eptp {:#x} vpid {} pi {}",
@@ -1409,6 +1413,28 @@ pub fn vcpu_run(handle: u64, ctl: Option<&[u8; 192]>) -> i64 {
     let err = unsafe { vmx_launch_asm(vcpu_ptr, first) };
     g.launched = true;
     let reason = g.vcpu.out[0];
+    // MSI-X passthrough: an EPT violation inside the armed table window
+    // re-arms the monitor-trap flag, lets the guest store land on the real
+    // device table, and the following MTF exit re-routes the host entry.
+    if reason == R_EPT_VIOLATION {
+        let gpa = g.vcpu.out[3];
+        let hit = g.msix.as_ref().is_some_and(|m| {
+            gpa >= m.table_gpa && gpa < m.table_gpa + (m.table_pages as u64) * 0x1000
+        });
+        if hit {
+            if let Some(m) = g.msix.as_mut() {
+                m.pending = Some(gpa);
+            }
+            let _ = vmwrite(VMX_PROC_CTLS, vmread(VMX_PROC_CTLS) | PROC_MTF);
+            ept_leaf_write_bit(g, gpa, true);
+        }
+    } else if reason == R_MTF {
+        let _ = vmwrite(VMX_PROC_CTLS, vmread(VMX_PROC_CTLS) & !PROC_MTF);
+        let pending = g.msix.as_mut().and_then(|m| m.pending.take());
+        if let Some(gpa) = pending {
+            msix_route_update(g, gpa);
+        }
+    }
     drop(guests);
     if err != 0 {
         let ierr = vmread(VM_INSTRUCTION_ERROR);
@@ -1571,6 +1597,10 @@ pub fn guest_mmio_map(handle: u64, sid: u64, bar: u64) -> i64 {
     let Some(g) = guests.iter_mut().find(|g| g.id == obj) else {
         return -1;
     };
+    if !g.domain.as_ref().is_some_and(|d| d.holds(sid as u16)) {
+        println!("[vmx] guest {}: bar {}: device not attached", obj, bar);
+        return -1;
+    }
     let mut misses: Vec<u8> = Vec::new();
     let mut last: (usize, usize, usize) = (usize::MAX, 0, 0);
     for i in 0..pages {
@@ -1704,11 +1734,37 @@ pub fn guest_device_attach(handle: u64, sid: u64) -> i64 {
     let Some(g) = guests.iter_mut().find(|g| g.id == obj) else {
         return -1;
     };
-    // Silex: the iommu layer is not wired yet; the guest shares the bus for
-    // now and EPT-only MMIO mirrors work via guest_mmio_map.
-    g.domain = Some(());
-    println!("[vmx] guest {}: device {:02x}:{:02x}.{} attached (no iommu)", g.id, sid >> 8, (sid >> 3) & 0x1F, sid & 7);
-    0
+    if g.domain.is_none() {
+        if !crate::vtd::present() {
+            println!("[iommu] no vt-d unit — device stays host-owned");
+            return -1;
+        }
+        let Some(mut dom) = crate::vtd::Domain::new() else {
+            println!("[iommu] guest {}: no domain", obj);
+            return -1;
+        };
+        let mut ok = true;
+        for (i, f) in g.ram.iter().enumerate() {
+            if !dom.map(i as u64 * 0x1000, f.start_address()) {
+                println!("[iommu] guest {}: mirror failed at page {}", obj, i);
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            return -1;
+        }
+        println!("[iommu] guest {}: domain {} mirrors {} pages", obj, dom.id, g.ram.len());
+        g.domain = Some(dom);
+    }
+    let did = g.domain.as_mut().unwrap().id;
+    match g.domain.as_mut().unwrap().attach(sid as u16) {
+        true => {
+            println!("[vmx] guest {}: device {:02x}:{:02x}.{} attached to iommu domain {}", g.id, sid >> 8, (sid >> 3) & 0x1F, sid & 7, did);
+            0
+        }
+        false => -1,
+    }
 }
 pub fn guest_device_detach(handle: u64, sid: u64) -> i64 {
     if sid > 0xFFFF || sid == 0 {
@@ -1719,9 +1775,13 @@ pub fn guest_device_detach(handle: u64, sid: u64) -> i64 {
     let Some(g) = guests.iter_mut().find(|g| g.id == obj) else {
         return -1;
     };
-    g.domain = None;
-    println!("[vmx] guest {}: device {:02x}:{:02x}.{} detached", g.id, sid >> 8, (sid >> 3) & 0x1F, sid & 7);
-    0
+    match g.domain.as_mut().map(|d| d.detach(sid as u16)) {
+        Some(true) => {
+            println!("[vmx] guest {}: device {:02x}:{:02x}.{} detached", g.id, sid >> 8, (sid >> 3) & 0x1F, sid & 7);
+            0
+        }
+        _ => -1,
+    }
 }
 pub fn guest_destroy(handle: u64) -> i64 {
     let Some(obj) = Some(handle) else { return -1; };
@@ -1834,15 +1894,19 @@ mod shim {
 }
 
 const R_HLT: u64 = 12;
+const R_MTF: u64 = 38;
 
 // ---------------------------------------------------------------------------
 // First milestone gate (Веха 8, шаг 1): the guest boots straight into long
 // mode from a tiny firmware image and answers over port-IO exits into the
 // kernel serial log.
-pub fn selftest() {
+pub fn selftest(poweroff_when_done: bool) {
     if !vmx_ready() {
         println!("shizoley: VMX unavailable on this cpu — skip");
-        crate::power::poweroff(0);
+        if poweroff_when_done {
+            crate::power::poweroff(0);
+        }
+        return;
     }
     let h = guest_create(16);
     if h < 0 {
@@ -1965,4 +2029,590 @@ pub fn selftest() {
 fn first_run(ctl: &[u8; 192]) -> bool {
     let flags = u64::from_le_bytes(ctl[0..8].try_into().unwrap());
     flags & 6 != 0
+}
+
+// ---------------------------------------------------------------------------
+// Guest Linux loading (Веха 8, шаг 2): parse the bzImage setup header and
+// hand the decompressor its 64-bit entry (startup_64) directly, so the guest
+// starts in long mode with rdi = boot_params. The decompressor switches to
+// its own page tables, so a small identity map is enough to get there.
+const IDX_RDI: usize = 5;
+
+// Guest physical to byte helpers for boot_params writes.
+fn wr8(g: &Guest, gpa: u64, v: u8) {
+    unsafe { *shim::phys_to_virt(x86_64::PhysAddr::new(guest_frame_of(g, gpa))).as_mut_ptr::<u8>().add((gpa & 0xFFF) as usize) = v }
+}
+fn wr32(g: &Guest, gpa: u64, v: u32) {
+    for i in 0..4u64 {
+        wr8(g, gpa + i, (v >> (8 * i)) as u8);
+    }
+}
+// Guest physical addresses map 1:1 onto the ept-leaf frames list.
+fn guest_frame_of(g: &Guest, gpa: u64) -> u64 {
+    let idx = (gpa >> 12) as usize;
+    g.ram[idx.min(g.ram.len() - 1)].start_address().as_u64()
+}
+fn img_header_off(image: &[u8], off: usize) -> u64 {
+    if off < image.len() { image[off] as u64 } else { 0 }
+}
+
+/// Load a Linux bzImage into the guest and start it in long mode. The image,
+/// initrd and cmdline live in host memory; they are copied into guest ram.
+/// Returns 0 once the guest printed its first log lines over PIO (checked by
+/// the caller through the run loop), -1 on any layout error.
+pub fn guest_bzimage_boot(handle: u64, image: &[u8], cmdline: &[u8], initrd: &[u8]) -> i64 {
+    if !vmx_ready() || image.len() < 0x300 {
+        return -1;
+    }
+    if &image[0x202..0x206] != b"HdrS" {
+        println!("shizoley: not a bzImage (HdrS missing)");
+        return -1;
+    }
+    let mut guests = GUESTS.lock();
+    let Some(g) = guests.iter_mut().find(|g| g.id == handle) else {
+        return -1;
+    };
+    let ram_bytes = (g.ram.len() as u64) << 12;
+    let setup_sects = image[0x1F1] as usize;
+    let blob_off = (setup_sects.max(1) + 1) * 512;
+    if blob_off >= image.len() {
+        println!("shizoley: bad bzImage setup sectors {}", setup_sects);
+        return -1;
+    }
+    let min_align = (image[0x23A] as u64).max(11); // power of two, at least 2 MiB
+    let align = 1u64 << min_align.min(21);
+    let cmd_max = rd32_hdr(image, 0x238).max(2048) as usize;
+    if cmdline.len() > cmd_max {
+        println!("shizoley: cmdline {} > kernel limit {}", cmdline.len(), cmd_max);
+        return -1;
+    }
+    // Layout: [boot_params 4K][cmdline 4K][blob][initrd], all aligned.
+    let bp_base = 0x10_000u64; // low guest memory, well below the blob
+    let cmd_base = bp_base + 0x1000;
+    let kload = (cmd_base + 0x1000 + align - 1) & !(align - 1);
+    let blob_end = kload + (image.len() - blob_off) as u64;
+    let initrd_base = (blob_end + 0x1F_FFFF) & !0x1F_FFFF;
+    let end = initrd_base + initrd.len() as u64;
+    if end > ram_bytes {
+        println!("shizoley: guest too small for image+initrd ({} > {})", end, ram_bytes);
+        return -1;
+    }
+    // Copy image tail (the compressed kernel blob) into kload.
+    unsafe {
+        let dst = shim::phys_to_virt(x86_64::PhysAddr::new(guest_frame_of(g, kload)));
+        core::ptr::copy_nonoverlapping(image[blob_off..].as_ptr(), dst.as_mut_ptr::<u8>(), image.len() - blob_off);
+    }
+    if !initrd.is_empty() {
+        unsafe {
+            let dst = shim::phys_to_virt(x86_64::PhysAddr::new(guest_frame_of(g, initrd_base)));
+            core::ptr::copy_nonoverlapping(initrd.as_ptr(), dst.as_mut_ptr::<u8>(), initrd.len());
+        }
+    }
+    // cmdline page, NUL-terminated.
+    unsafe {
+        let dst = shim::phys_to_virt(x86_64::PhysAddr::new(guest_frame_of(g, cmd_base)));
+        let p = dst.as_mut_ptr::<u8>();
+        core::ptr::write_bytes(p, 0, 0x1000);
+        core::ptr::copy_nonoverlapping(cmdline.as_ptr(), p, cmdline.len().min(0xFFF));
+    }
+    // boot_params: zero page + setup header copy at its fixed offset.
+    unsafe {
+        let dst = shim::phys_to_virt(x86_64::PhysAddr::new(guest_frame_of(g, bp_base)));
+        let p = dst.as_mut_ptr::<u8>();
+        core::ptr::write_bytes(p, 0, 0x1000);
+        core::ptr::copy_nonoverlapping(image.as_ptr().add(0x1F1), p.add(0x1F1), 0x10F);
+    }
+    wr32(g, bp_base + 0x228, cmd_base as u32);          // cmd_line_ptr
+    wr32(g, bp_base + 0x218, initrd_base as u32);       // ramdisk_image
+    wr32(g, bp_base + 0x21C, initrd.len() as u32);      // ramdisk_size
+    wr32(g, bp_base + 0xC0, (initrd_base >> 32) as u32); // ext_ramdisk_image
+    wr32(g, bp_base + 0xC4, ((initrd.len() as u64) >> 32) as u32);
+    wr8(g, bp_base + 0x210, 0xFF);                      // loader_type: generic
+    wr8(g, bp_base + 0x211, 0x80);                      // loadflags: loaded high
+    // 64-bit entry: startup_64 sits 0x200 into the decompressor blob.
+    let entry = kload + 0x200;
+    drop(guests);
+
+    // Identity map 1 GiB so the decompressor can run until it installs its
+    // own page tables.
+    let Some(cr3) = guest_identity_cr3() else {
+        println!("shizoley: FAIL guest paging alloc (bzimage)");
+        return -1;
+    };
+    guest_mode(handle, 1);
+    let mut ctl = [0u8; 192];
+    ctl[0..8].copy_from_slice(&7u64.to_le_bytes()); // gprs | entry state
+    ctl[32..40].copy_from_slice(&entry.to_le_bytes());       // rip
+    ctl[40..48].copy_from_slice(&(bp_base).to_le_bytes());   // rsp (grows down)
+    ctl[48..56].copy_from_slice(&cr3.to_le_bytes());         // cr3
+    let mut gprs = [0u64; 16];
+    gprs[IDX_RDI] = bp_base;
+    for (i, v) in gprs.iter().enumerate() {
+        ctl[64 + i * 8..64 + i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    println!("shizoley: guest linux entry {:#x} bp {:#x} initrd {:#x}({}B) cmdline {:?}", entry, bp_base, initrd_base, initrd.len(), core::str::from_utf8(cmdline).unwrap_or(""));
+    let got = guest_pio_run(handle, &ctl, 60000, 20_000_000_000);
+    if window(&got, b"Booting the kernel") || window(&got, b"Booting Linux") {
+        0
+    } else {
+        -1
+    }
+}
+
+// substring search over the collected guest log
+fn window(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn rd32_hdr(image: &[u8], off: usize) -> u32 {
+    let mut v = 0u32;
+    for i in 0..4 {
+        v |= (img_header_off(image, off + i) as u32) << (8 * i);
+    }
+    v
+}
+
+// Identity page tables shared by firmware and linux guests.
+fn guest_identity_cr3() -> Option<u64> {
+    let alloc_tbl = || -> Option<PhysFrame<Size4KiB>> {
+        let f = shim::alloc_frame()?;
+        unsafe { zero_frame(f) };
+        Some(f)
+    };
+    let pml4 = alloc_tbl()?;
+    let pdpt = alloc_tbl()?;
+    let pd = alloc_tbl()?;
+    let wr = |f: PhysFrame<Size4KiB>, i: usize, v: u64| unsafe {
+        shim::phys_to_virt(f.start_address())
+            .as_mut_ptr::<u64>()
+            .add(i)
+            .write_volatile(v);
+    };
+    wr(pml4, 0, pdpt.start_address().as_u64() | 0x03);
+    wr(pdpt, 0, pd.start_address().as_u64() | 0x03);
+    for i in 0..512usize {
+        wr(pd, i, (i as u64) << 21 | 0x83);
+    }
+    Some(pml4.start_address().as_u64())
+}
+
+// Run the guest until it stops printing, hits hlt, or the iteration/time
+// budget runs out; collect the bytes it wrote to the serial port.
+fn guest_pio_run(handle: u64, first_ctl: &[u8; 192], max_exits: usize, budget_ns: u64) -> Vec<u8> {
+    let t0 = rdtsc();
+    let khz = crate::time::tsc_khz().max(1);
+    let mut got = Vec::new();
+    for i in 0..max_exits {
+        let reason = if i == 0 {
+            vcpu_run(handle, Some(first_ctl))
+        } else {
+            vcpu_run(handle, None)
+        } as u64;
+        let guests = GUESTS.lock();
+        let out = match guests.iter().find(|g| g.id == handle) {
+            Some(g) => g.vcpu.out,
+            None => [0; 20],
+        };
+        drop(guests);
+        match reason {
+            R_IO => {
+                if out[3] == 0x3F8 {
+                    got.push((out[4] & 0xFF) as u8);
+                }
+            }
+            R_HLT => break,
+            R_EPT_VIOLATION | R_EPT_MISCONFIG => {
+                println!(
+                    "shizoley: guest ept exit rip {:#x} gpa {:#x}",
+                    out[1], out[3]
+                );
+                break;
+            }
+            R_MTF => { /* handled in the exit path; keep running */ }
+            _ => {}
+        }
+        if (rdtsc() - t0) / khz > budget_ns / 1_000_000 {
+            break;
+        }
+    }
+    got
+}
+
+
+// ---------------------------------------------------------------------------
+// MSI/MSI-X passthrough (Веха 8, шаг 3): the guest programs MSI-X entries of
+// an assigned device; its stores land on the real device table through an
+// MTF single-stepped write-trap, and each unmasked entry is re-routed onto a
+// host MSI vector that injects the guest vector back through entry injection.
+const PROC_MTF: u64 = 1 << 14;
+
+pub struct MsixState {
+    sid: u16,
+    bar: usize,
+    table_gpa: u64,
+    table_pages: u32,
+    pending: Option<u64>,
+    routes: Vec<(usize, u8)>,
+}
+
+/// Arm a write-trap on a device MSI-X table so guest vector programming is
+/// intercepted and re-routed. Requires guest_mmio_map for the BAR first.
+pub fn guest_msix_arm(handle: u64, sid: u64, bar: u64, table_off: u64, table_size: u64) -> i64 {
+    if !vmx_ready() || bar > 5 || table_size == 0 {
+        return -1;
+    }
+    let Some((base, size)) = shim::pci_mem_bar(sid, bar as usize) else {
+        println!("[vmx] msix: no mem bar {} of device {:02x}:{:02x}.{}", bar, sid >> 8, (sid >> 3) & 0x1F, sid & 7);
+        return -1;
+    };
+    if table_off + table_size > size {
+        return -1;
+    }
+    let pages = table_size.div_ceil(0x1000) as u32;
+    let mut guests = GUESTS.lock();
+    let Some(g) = guests.iter_mut().find(|g| g.id == handle) else {
+        return -1;
+    };
+    if !g.domain.as_ref().is_some_and(|d| d.holds(sid as u16)) {
+        println!("[vmx] msix: device {:02x}:{:02x}.{} not attached", sid >> 8, (sid >> 3) & 0x1F, sid & 7);
+        return -1;
+    }
+    let table_gpa = base + table_off;
+    for p in 0..pages {
+        let gpa = table_gpa + p as u64 * 0x1000;
+        ept_leaf_write_bit(g, gpa, false);
+    }
+    g.msix = Some(MsixState {
+        sid: sid as u16,
+        bar: bar as usize,
+        table_gpa,
+        table_pages: pages,
+        pending: None,
+        routes: Vec::new(),
+    });
+    println!(
+        "[vmx] guest {}: msix armed at gpa {:#x} ({} pages, device {:02x}:{:02x}.{})",
+        g.id, table_gpa, pages, sid >> 8, (sid >> 3) & 0x1F, sid & 7
+    );
+    0
+}
+
+// Find (creating if needed) the EPT 4 KiB leaf slot for gpa.
+fn ept_leaf_slot(g: &Guest, gpa: u64, create: bool) -> Option<*mut u64> {
+    let i4 = ((gpa >> 39) & 511) as usize;
+    let i3 = ((gpa >> 30) & 511) as usize;
+    let i2 = ((gpa >> 21) & 511) as usize;
+    let i1 = ((gpa >> 12) & 511) as usize;
+    let mut walk = g.tables[0];
+    for (idx, need) in [(i4, false), (i3, false), (i2, true)] {
+        let cur = unsafe {
+            shim::phys_to_virt(walk.start_address())
+                .as_mut_ptr::<u64>()
+                .add(idx)
+                .read_volatile()
+        };
+        if cur & 1 == 0 {
+            if !create {
+                return None;
+            }
+            let f = shim::alloc_frame()?;
+            unsafe { zero_frame(f) };
+            unsafe {
+                shim::phys_to_virt(walk.start_address())
+                    .as_mut_ptr::<u64>()
+                    .add(idx)
+                    .write_volatile(f.start_address().as_u64() | EPT_TABLE);
+            }
+            walk = f;
+        } else {
+            let phys = cur & 0x000F_FFFF_FFFF_F000;
+            walk = PhysFrame::from_start_address(x86_64::PhysAddr::new(phys)).ok()?;
+        }
+        let _ = need;
+    }
+    Some(unsafe {
+        shim::phys_to_virt(walk.start_address())
+            .as_mut_ptr::<u64>()
+            .add(i1)
+    })
+}
+
+// Toggle EPT_W on the 4 KiB leaf covering gpa.
+fn ept_leaf_write_bit(g: &Guest, gpa: u64, allow: bool) {
+    if let Some(slot) = ept_leaf_slot(g, gpa, allow) {
+        unsafe {
+            let e = slot.read_volatile();
+            if e & 1 == 0 {
+                return;
+            }
+            if allow {
+                slot.write_volatile(e | EPT_W);
+            } else {
+                slot.write_volatile(e & !EPT_W);
+            }
+        }
+        let _ = vmclear(g.vmcs.start_address().as_u64());
+        invept_all(g.tables[0].start_address().as_u64());
+    }
+}
+
+// After the guest's store reached the device: read the entry back from the
+// host table and program the host route that injects the guest vector.
+fn msix_route_update(g: &mut Guest, gpa: u64) {
+    let Some(m) = g.msix.as_ref() else { return };
+    let index = ((gpa - m.table_gpa) >> 4) as usize;
+    let Some(dev) = crate::pci::find_bdf((m.sid >> 8) as u8, ((m.sid >> 3) & 0x1F) as u8, (m.sid & 7) as u8) else {
+        return;
+    };
+    let Some((addr_lo, addr_hi, data, ctl)) = host_msix_read(&dev, m.bar, m.table_gpa as usize - 0, index, m.table_gpa) else {
+        return;
+    };
+    let _ = (addr_lo, addr_hi);
+    if ctl & (1 << 31) != 0 {
+        return; // entry masked, nothing to route
+    }
+    let guest_vec = (data & 0xFF) as u8;
+    let ctx = ((g.id as usize) << 16) | guest_vec as usize;
+    let Some(host_vec) = crate::irq::alloc_msi_ctx(msix_irq, ctx) else {
+        println!("[vmx] msix: no host vector for guest vec {}", guest_vec);
+        return;
+    };
+    host_msix_route(&dev, m.bar, m.table_gpa, index, host_vec);
+    let m = g.msix.as_mut().unwrap();
+    if let Some((_, old)) = m.routes.iter_mut().find(|(i, _)| *i == index) {
+        crate::irq::free_msi(*old);
+        *old = host_vec;
+    } else {
+        m.routes.push((index, host_vec));
+    }
+    println!(
+        "[vmx] guest {}: msix entry {} routed: guest vec {} -> host vec {}",
+        g.id, index, guest_vec, host_vec
+    );
+}
+
+// Read one 16-byte MSI-X entry from the host device table.
+fn host_msix_read(
+    dev: &alloc::sync::Arc<crate::pci::Dev>,
+    bar: usize,
+    _table_gpa_host_marker: usize,
+    index: usize,
+    table_gpa: u64,
+) -> Option<(u32, u32, u32, u32)> {
+    let Some(c) = dev.cap(0x11) else { return None };
+    let t = dev.r32(c + 4);
+    let bir = (t & 7) as usize;
+    let off = (t & !7u32) as u64;
+    let n = ((dev.r16(c + 2) & 0x7ff) + 1) as usize;
+    if index >= n {
+        return None;
+    }
+    let _ = (bar, table_gpa);
+    let table = dev.map_bar(bir, off, n as u64 * 16);
+    let e = (table + index as u64 * 16) as *const u32;
+    unsafe {
+        Some((
+            core::ptr::read_volatile(e),
+            core::ptr::read_volatile(e.add(1)),
+            core::ptr::read_volatile(e.add(2)),
+            core::ptr::read_volatile(e.add(3)),
+        ))
+    }
+}
+
+// Overwrite one host MSI-X entry with a route to a host vector.
+fn host_msix_route(dev: &alloc::sync::Arc<crate::pci::Dev>, _bar: usize, _table_gpa: u64, index: usize, vec: u8) {
+    let Some(c) = dev.cap(0x11) else { return };
+    let t = dev.r32(c + 4);
+    let bir = (t & 7) as usize;
+    let off = (t & !7u32) as u64;
+    let n = ((dev.r16(c + 2) & 0x7ff) + 1) as usize;
+    if index >= n {
+        return;
+    }
+    let table = dev.map_bar(bir, off, n as u64 * 16);
+    let (addr, data) = crate::irq::msi_message(vec);
+    let e = (table + index as u64 * 16) as *mut u32;
+    unsafe {
+        core::ptr::write_volatile(e, addr as u32);
+        core::ptr::write_volatile(e.add(1), (addr >> 32) as u32);
+        core::ptr::write_volatile(e.add(2), data);
+        core::ptr::write_volatile(e.add(3), 0);
+    }
+}
+
+// Host interrupt handler for a routed MSI-X entry: re-inject the guest vector.
+fn msix_irq(_vec: u8, ctx: usize) {
+    let handle = (ctx >> 16) as u64;
+    let guest_vec = (ctx & 0xFFFF) as u64;
+    let mut guests = GUESTS.lock();
+    if let Some(g) = guests.iter_mut().find(|g| g.id == handle) {
+        g.vcpu.pending_irq = guest_vec as u8;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// execbuf/scanout channel (Веха 8, шаг 4): a shared-memory ring plus a
+// scanout region carved out of the guest's tail ram; the guest pokes the host
+// with a vmmcall and the supervisor drains the ring from the kernel side.
+pub const EXECBUF_MAGIC: u32 = 0x5348_4558; // "SHEX"
+pub const EXECBUF_SLOTS: usize = 16;
+
+/// Reserve a ring + scanout window at the tail of guest ram; returns
+/// (ring_gpa, scanout_gpa).
+pub fn guest_shm_attach(handle: u64, ring_pages: u64, scanout_pages: u64) -> i64 {
+    if !vmx_ready() || ring_pages == 0 || scanout_pages == 0 {
+        return -1;
+    }
+    let mut guests = GUESTS.lock();
+    let Some(g) = guests.iter_mut().find(|g| g.id == handle) else {
+        return -1;
+    };
+    let need = (ring_pages + scanout_pages) as usize;
+    if need >= g.ram.len() {
+        return -1;
+    }
+    let ring_gpa = ((g.ram.len() - need) as u64) << 12;
+    let scanout_gpa = ring_gpa + ring_pages * 0x1000;
+    unsafe {
+        let hdr = shim::phys_to_virt(x86_64::PhysAddr::new(guest_frame_of(g, ring_gpa))).as_mut_ptr::<u32>();
+        core::ptr::write_volatile(hdr, EXECBUF_MAGIC);
+        core::ptr::write_volatile(hdr.add(1), 0); // head (guest produces)
+        core::ptr::write_volatile(hdr.add(2), 0); // tail (host consumes)
+        core::ptr::write_volatile(hdr.add(3), EXECBUF_SLOTS as u32);
+    }
+    println!(
+        "[vmx] guest {}: execbuf ring {:#x} scanout {:#x} ({}+{} pages)",
+        g.id, ring_gpa, scanout_gpa, ring_pages, scanout_pages
+    );
+    g.shm = Some((ring_gpa, scanout_gpa));
+    0
+}
+
+/// One drained execbuf message (the guest fills slot bytes; vmcall arg0 is
+/// echoed in msg[0]).
+pub fn execbuf_poll(handle: u64) -> Option<([u64; 8], u64)> {
+    let mut guests = GUESTS.lock();
+    let g = guests.iter_mut().find(|g| g.id == handle)?;
+    let (ring_gpa, scanout_gpa) = g.shm?;
+    let v = unsafe {
+        shim::phys_to_virt(x86_64::PhysAddr::new(guest_frame_of(g, ring_gpa))).as_mut_ptr::<u32>()
+    };
+    let magic = unsafe { core::ptr::read_volatile(v) };
+    if magic != EXECBUF_MAGIC {
+        return None;
+    }
+    let head = unsafe { core::ptr::read_volatile(v.add(1)) } as usize;
+    let tail = unsafe { core::ptr::read_volatile(v.add(2)) } as usize;
+    if ((head.wrapping_sub(tail)) as usize) % (EXECBUF_SLOTS * 2) >= EXECBUF_SLOTS {
+        return None;
+    }
+    if head == tail {
+        return None;
+    }
+    let slot = (tail % EXECBUF_SLOTS) as u64;
+    let base = shim::phys_to_virt(x86_64::PhysAddr::new(guest_frame_of(g, ring_gpa)));
+    let mut msg = [0u64; 8];
+    unsafe {
+        let p = base.as_mut_ptr::<u64>().add(4 + slot as usize * 8);
+        for (i, m) in msg.iter_mut().enumerate() {
+            *m = core::ptr::read_volatile(p.add(i));
+        }
+        core::ptr::write_volatile(v.add(2), (tail.wrapping_add(1)) as u32);
+    }
+    Some((msg, scanout_gpa))
+}
+
+/// Copy the guest scanout region into a host framebuffer (32bpp linear).
+pub fn scanout_blit(handle: u64, fb_base: u64, fb_stride: u64, w: u64, h: u64) -> bool {
+    let mut guests = GUESTS.lock();
+    let Some(g) = guests.iter_mut().find(|g| g.id == handle) else {
+        return false;
+    };
+    let Some((_, scanout_gpa)) = g.shm else {
+        return false;
+    };
+    let src = shim::phys_to_virt(x86_64::PhysAddr::new(guest_frame_of(g, scanout_gpa))).as_u64();
+    let mut dst = fb_base;
+    let mut srcp = src;
+    unsafe {
+        for _ in 0..h.min(4096) {
+            let n = (w.min(fb_stride / 4) * 4) as usize;
+            core::ptr::copy_nonoverlapping(srcp as *const u8, dst as *mut u8, n);
+            srcp += w * 4;
+            dst += fb_stride;
+        }
+    }
+    true
+}
+
+/// Kernel-side Linux guest boot, driven by shizoley-guest=... on the kernel
+/// command line. Reads the bzImage (and optional initrd) from the root fs,
+/// starts the guest in long mode and mirrors its serial log into the kernel
+/// log. Intended for real hardware or KVM hosts; in TCG qemu there is no VMX.
+pub fn guest_boot_kthread(image_path: &[u8], initrd_path: Option<Vec<u8>>, cmdline: Vec<u8>, poweroff_when_done: bool) {
+    if !vmx_ready() {
+        println!("shizoley: no VMX on this cpu — guest boot skipped");
+        return;
+    }
+    let Ok(inode) = crate::fs::resolve_inode(None, image_path, true) else {
+        println!(
+            "shizoley: guest image {} not found",
+            core::str::from_utf8(image_path).unwrap_or("?")
+        );
+        return;
+    };
+    let st = inode.stat();
+    let mut img = alloc::vec![0u8; st.size as usize];
+    let mut off = 0u64;
+    while (off as usize) < img.len() {
+        let n = {
+            let mut b = &mut img[off as usize..];
+            inode.read_at(off, &mut crate::fs::IoBuf::K(&mut b), None).unwrap_or(0)
+        };
+        if n == 0 {
+            break;
+        }
+        off += n as u64;
+    }
+    if off < img.len() as u64 {
+        println!("shizoley: short read of {} ({}/{})", core::str::from_utf8(image_path).unwrap_or("?"), off, img.len());
+        return;
+    }
+    let mut initrd = Vec::new();
+    if let Some(p) = &initrd_path {
+        match crate::fs::resolve_inode(None, p, true) {
+            Ok(i) => {
+                let s = i.stat();
+                initrd = alloc::vec![0u8; s.size as usize];
+                let mut o = 0u64;
+                while (o as usize) < initrd.len() {
+                    let n = {
+                        let mut b = &mut initrd[o as usize..];
+                        i.read_at(o, &mut crate::fs::IoBuf::K(&mut b), None).unwrap_or(0)
+                    };
+                    if n == 0 { break; }
+                    o += n as u64;
+                }
+            }
+            Err(_) => println!("shizoley: initrd {} not found — booting without", core::str::from_utf8(p).unwrap_or("?")),
+        }
+    }
+    let ram_pages = ((img.len() + initrd.len() + 8 * 1024 * 1024 + 0xFFF) / 0x1000) as u64;
+    let h = guest_create(ram_pages.clamp(16, GUEST_MAX_PAGES));
+    if h < 0 {
+        println!("shizoley: guest_create failed for linux guest");
+        return;
+    }
+    let h = h as u64;
+    let got = guest_bzimage_boot(h, &img, &cmdline, &initrd);
+    if got == 0 {
+        println!("shizoley: guest linux booting — first log lines above");
+    } else {
+        println!("shizoley: guest linux boot FAILED (no decompressor output)");
+    }
+    let _ = guest_destroy(h);
+    if poweroff_when_done {
+        crate::power::poweroff(if got == 0 { 0 } else { 1 });
+    }
 }

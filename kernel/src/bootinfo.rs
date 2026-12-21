@@ -289,6 +289,29 @@ pub fn fadt_power_info(rsdp: u64) -> Option<AcpiPower> {
 
 
 
+pub fn dmar_units(rsdp: u64) -> alloc::vec::Vec<u64> {
+    let mut out = alloc::vec::Vec::new();
+    let Some(dmar) = acpi_table(rsdp, b"DMAR") else { return out };
+    unsafe {
+        let len = core::ptr::read_unaligned(dmar.add(4) as *const u32) as usize;
+        if len < 48 { return out }
+        let mut off = 48usize;
+        while off + 4 <= len {
+            let typ = core::ptr::read_unaligned(dmar.add(off) as *const u16);
+            let slen = core::ptr::read_unaligned(dmar.add(off + 2) as *const u16) as usize;
+            if slen < 4 || off + slen > len { break }
+            if typ == 0 && slen >= 16 {
+                let reg_base = core::ptr::read_unaligned(dmar.add(off + 8) as *const u64);
+                if reg_base != 0 {
+                    out.push(reg_base);
+                }
+            }
+            off += slen;
+        }
+    }
+    out
+}
+
 pub fn disable_vtd_pmr(rsdp: u64) {
     let Some(dmar) = acpi_table(rsdp, b"DMAR") else { return };
     unsafe {

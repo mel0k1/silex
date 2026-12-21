@@ -55,7 +55,7 @@ truncate -s $((ESP_SECTORS * 512)) "$ESP"
 "$MMD" -i "$ESP" ::/EFI ::/EFI/BOOT ::/EFI/ferrite
 "$MCOPY" -i "$ESP" "$LOADER" ::/EFI/BOOT/BOOTX64.EFI
 "$MCOPY" -i "$ESP" "$KERNEL" ::/EFI/ferrite/ferrite
-printf 'root=/dev/nvme0n1p2 init=/bin/aetheris console=ttyS0\n' > "$WORK/cmdline.txt"
+printf 'root=/dev/nvme0n1p2 init=/bin/aetheris console=ttyS0 shizoley-test\n' > "$WORK/cmdline.txt"
 "$MCOPY" -i "$ESP" "$WORK/cmdline.txt" ::/EFI/ferrite/cmdline.txt
 
 # 3. ext4 root seeded from a host directory (same set the pivot smoke runs)

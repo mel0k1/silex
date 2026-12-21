@@ -30,6 +30,7 @@ mod nv_rs;
 mod nvme;
 mod ahci;
 mod shizoley;
+mod vtd;
 mod pgo;
 mod prof;
 #[cfg(feature = "nvidia")]
@@ -142,6 +143,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     let (ioapic, cpus) = bootinfo::madt(bi.rsdp);
     power::init(bi.rsdp);
     bootinfo::disable_vtd_pmr(bi.rsdp);
+    vtd::init(bi.rsdp, &bi.low[..bi.nlow]);
     irq::init(ioapic);
     arch::smp::init(&cpus);
     console::port80(0x30);
@@ -228,7 +230,19 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     console::start_tx_kthread();
     usb::start_async_probe();
     if bi.cmdline.split(' ').any(|a| a == "shizoley-test") {
-        task::kthread::spawn("shizoley-test", shizoley::selftest);
+        let done = bi.cmdline.split(' ').any(|a| a == "shizoley-poweroff");
+        task::kthread::spawn("shizoley-test", move || shizoley::selftest(done));
+    }
+    if let Some(p) = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("shizoley-guest=")) {
+        let ipath = p.as_bytes().to_vec();
+        let irpath = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("shizoley-initrd=")).map(|s| s.as_bytes().to_vec());
+        let mut gcmd = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("shizoley-cmd=")).unwrap_or("console=ttyS0,115200 earlyprintk=serial,ttyS0,115200").as_bytes().to_vec();
+        if gcmd.starts_with(b"\"") {
+            gcmd.remove(0);
+            if gcmd.ends_with(b"\"") { gcmd.pop(); }
+        }
+        let done = bi.cmdline.split(' ').any(|a| a == "shizoley-poweroff");
+        task::kthread::spawn("shizoley-guest", move || shizoley::guest_boot_kthread(&ipath, irpath, gcmd, done));
     }
 
     let init_path: &[u8] = if let Some(p) = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")) {

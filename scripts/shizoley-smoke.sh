@@ -59,7 +59,7 @@ timeout "$TIMEOUT" "$QEMU" \
     -display none -monitor none -serial stdio -no-reboot -nic none \
     -kernel target/x86_64-unknown-none/release/ferrite \
     -initrd "$DIR/init.cpio" \
-    -append "console=ttyS0 shizoley-test" 2>&1 | tee "$LOG" | tail -3
+    -append "console=ttyS0 shizoley-test shizoley-poweroff" 2>&1 | tee "$LOG" | tail -3
 RC=${PIPESTATUS[0]}
 if [ "$RC" -ne 0 ] && [ "$RC" -ne 124 ]; then
     echo "FAIL: qemu exited with rc=$RC — see $LOG"
@@ -69,8 +69,9 @@ fi
 if grep -q 'shizoley: SELFTEST PASS' "$LOG"; then
     echo "PASS: shizoley guest in long mode answered over PIO exits"
 elif grep -q '\[vmx\] probe: not supported' "$LOG" \
-    && grep -q '\[vmx\] probe: cpuid.1.ecx' "$LOG"; then
-    echo "PASS: shizoley vendored module loads and probes; VMX absent in TCG (full path needs KVM/bare metal)"
+    && grep -q '\[vmx\] probe: cpuid.1.ecx' "$LOG" \
+    && grep -q '\[iommu\]' "$LOG"; then
+    echo "PASS: shizoley vendored module + vt-d layer load and probe; VMX absent in TCG (full path needs KVM/bare metal)"
 else
     echo "FAIL: shizoley probe missing or kernel crashed — see $LOG"
     exit 1
