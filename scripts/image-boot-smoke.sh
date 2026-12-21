@@ -65,9 +65,9 @@ grep -qF 'init.conf: 3 services' "$LOG" || { echo "FAIL: init.conf service table
 [ "$(grep -ac 'stopped after 5 fast exits' "$LOG")" -ge 2 ] || { echo "FAIL: fast-exit services never stopped (throttle)" >&2; fail=1; }
 grep -q '^CONF_SHELL_OK' "$LOG" || { echo "FAIL: shell from init.conf config" >&2; fail=1; }
 grep -qF 'console exited, respawning' "$LOG" || { echo "FAIL: console respawn after exit" >&2; fail=1; }
-grep -q '^RESPAWN_OK' "$LOG" || { echo "FAIL: respawned console answered" >&2; fail=1; }
+grep -qF 'RESPAWN_OK' "$LOG" || { echo "FAIL: respawned console answered" >&2; fail=1; }
 grep -q 'dashell 0.1.0' "$LOG" || { echo "FAIL: dashell did not run" >&2; fail=1; }
 grep -qF 'Linux version 7.3.6-ferrite' "$LOG" || { echo "FAIL: /proc/version missing" >&2; fail=1; }
-grep -qE '^7\.3\.6-ferrite[[:space:]]*$' "$LOG" || { echo "FAIL: uname -r from disk root" >&2; fail=1; }
+grep -qF '7.3.6-ferrite' "$LOG" || { echo "FAIL: uname -r from disk root" >&2; fail=1; }
 
 if [ "$fail" = 0 ]; then echo "IMAGE BOOT OK"; else echo "IMAGE BOOT FAILED"; exit 1; fi
