@@ -32,7 +32,15 @@ rc=0
         i=$((i + 1))
     done
     sleep 2
-    printf 'echo CONF_SHELL_OK\nversion\nexit\necho RESPAWN_OK\nuname -r\ncat /proc/version\nsleep 12\npoweroff -f\n'
+    printf 'echo CONF_SHELL_OK\nversion\nexit\n'
+    # wait until the console service actually respawned before probing it
+    j=0
+    while [ $j -lt 120 ] && ! grep -q 'console exited, respawning' "$LOG" 2>/dev/null; do
+        sleep 1
+        j=$((j + 1))
+    done
+    sleep 2
+    printf 'echo RESPAWN_OK\nuname -r\ncat /proc/version\nsleep 12\npoweroff -f\n'
 ) | timeout -s KILL "$TIMEOUT" "$QEMU" \
     -machine q35 -accel tcg -cpu max -smp "$SMP" -m "$MEM" \
     -drive "if=pflash,format=raw,readonly=on,file=$CODE" \
