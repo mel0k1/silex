@@ -166,10 +166,10 @@ impl AhciPort {
         tbl[4] = lba as u8;
         tbl[5] = (lba >> 8) as u8;
         tbl[6] = (lba >> 16) as u8;
-        tbl[7] = (lba >> 24) as u8;
-        tbl[8] = (lba >> 32) as u8;
-        tbl[9] = (lba >> 40) as u8;
-        tbl[11] = 0x40; // device: LBA mode
+        tbl[7] = 0x40; // device register at FIS byte 7: LBA mode bit
+        tbl[8] = (lba >> 24) as u8;
+        tbl[9] = (lba >> 32) as u8;
+        tbl[10] = (lba >> 40) as u8;
         tbl[12] = count as u8;
         tbl[13] = (count >> 8) as u8;
 
