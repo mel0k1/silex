@@ -619,7 +619,9 @@ pub fn init() {
     
     
     
-    let need_sync_scan = crate::cmdline().split(' ').any(|a| a.starts_with("root=/dev/sd"));
+    let need_sync_scan = crate::cmdline().split(' ').any(|a| {
+        a.starts_with("root=/dev/sd") || a.starts_with("root=PARTUUID=") || a == "root=auto"
+    });
     if need_sync_scan {
         for port in 1..=ctrl.max_ports {
             let Some(speed) = ctrl.probe_and_reset_port(port) else { continue };

@@ -51,6 +51,7 @@ const KERNEL_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\ferrite");
 const INITRD_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\initramfs.cpio");
 const INITRD_GZ_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\initramfs.cpio.gz");
 const INITRD_ZST_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\initramfs.cpio.zst");
+const INITRD_GZ_SHORT: &CStr16 = cstr16!("\\EFI\\ferrite\\INITRD.GZ");
 const CMDLINE_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\cmdline.txt");
 
 
@@ -151,7 +152,7 @@ fn prepare() -> Result<Prepared, String> {
     
     let t = Timer::start();
     let mut initrd: Option<(&CStr16, Vec<u8>)> = None;
-    for path in [INITRD_ZST_PATH, INITRD_GZ_PATH, INITRD_PATH] {
+    for path in [INITRD_ZST_PATH, INITRD_GZ_PATH, INITRD_GZ_SHORT, INITRD_PATH] {
         match read_file(&mut root, path)? {
             Some(d) if !d.is_empty() => {
                 initrd = Some((path, d));

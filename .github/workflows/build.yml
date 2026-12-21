@@ -484,8 +484,12 @@ jobs:
         run: bash scripts/mkguest-initramfs.sh
       - name: build silex.iso
         run: bash scripts/mkiso.sh
-      - name: boot check the iso under OVMF
+      - name: boot check the iso under OVMF (cd path)
         run: TIMEOUT=420 scripts/iso-boot-smoke.sh
+      - name: boot check the iso and the img as USB sticks ( Rufus/dd path )
+        run: |
+          TIMEOUT=420 scripts/usb-boot-smoke.sh iso
+          TIMEOUT=420 scripts/usb-boot-smoke.sh img
 
   selfhost-userland:
     runs-on: ubuntu-latest

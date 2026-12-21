@@ -40,12 +40,16 @@ ROOT_SECTORS=196608    # 96 MiB: holds the userland plus the shizoley guest imag
 # 1. GPT layout
 IMG="$WORK/silex.img"
 truncate -s 224M "$IMG"
+# stable partition GUIDs so root=PARTUUID=... survives real-hardware device
+# renaming (a USB stick is sda, an internal disk is nvme0n1, ...)
+ESP_UUID="a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+ROOT_UUID="7e11d47a-6b3c-4f8e-9a2d-15c0ffeeba55"
 "$SFDISK" -q "$IMG" <<EOF
 label: gpt
 unit: sectors
 first-lba: 2048
-start=$ESP_START, size=$ESP_SECTORS, type=uefi
-start=$ROOT_START, size=$ROOT_SECTORS, type=linux
+start=$ESP_START, size=$ESP_SECTORS, type=uefi, uuid=$ESP_UUID
+start=$ROOT_START, size=$ROOT_SECTORS, type=linux, uuid=$ROOT_UUID
 EOF
 
 # 2. ESP: loader at the removable-media fallback path, kernel + cmdline
@@ -59,7 +63,7 @@ GUEST_ARGS=""
 if [ -f "$R/build/guest/bzImage" ] && [ -f "$R/build/guest/initrd.img" ]; then
     GUEST_ARGS="shizoley-guest=/boot/guest/bzImage shizoley-initrd=/boot/guest/initrd.img"
 fi
-printf 'root=/dev/nvme0n1p2 init=/bin/aetheris console=ttyS0 shizoley-test %s\n' "$GUEST_ARGS" > "$WORK/cmdline.txt"
+printf 'root=PARTUUID=%s init=/bin/aetheris console=ttyS0 shizoley-test %s\n' "$ROOT_UUID" "$GUEST_ARGS" > "$WORK/cmdline.txt"
 "$MCOPY" -i "$ESP" "$WORK/cmdline.txt" ::/EFI/ferrite/cmdline.txt
 
 # 3. ext4 root seeded from a host directory (same set the pivot smoke runs)
@@ -102,6 +106,6 @@ dd if="$ROOT" of="$IMG" bs=512 seek=$ROOT_START conv=notrunc status=none
 
 if [ "$OUT" != /dev/null ]; then
     cp "$IMG" "$OUT"
-    echo "silex.img: $OUT ($(( ($(stat -c %s "$OUT") + 1048575) / 1048576 )) MiB, ESP $((ESP_SECTORS / 2))M + root $((ROOT_SECTORS / 2))M)"
+    echo "silex.img: $OUT ($(( ($(stat -c %s "$OUT") + 1048575) / 1048576 )) MiB, ESP $((ESP_SECTORS * 512 / 1048576))M + root $((ROOT_SECTORS * 512 / 1048576))M)"
 fi
 echo "work dir: $WORK"

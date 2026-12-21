@@ -116,6 +116,68 @@ pub fn poll_deferred_init() {
     cpu::irq_enable();
 }
 
+/// Mount `dev` as the root filesystem and finish the rootfs boot setup.
+fn mount_root_dev(
+    dev: alloc::sync::Arc<dyn crate::blk::BlockDevice>,
+    label: &str,
+    root_fstype: &str,
+    devdir: alloc::sync::Arc<dyn fs::Inode>,
+) {
+    let (disk_root, fstype_name) = match root_fstype {
+        "ext4" => (fs::ext4::mount(dev), "ext4"),
+        "vfat" | "fat32" => (fs::fat32::mount(dev), "vfat"),
+        other => panic!("unsupported rootfstype={}", other),
+    };
+    let disk_root = disk_root
+        .unwrap_or_else(|e| panic!("mount root={} ({}) failed: {:?}", label, fstype_name, e));
+    let _ = fs::umount(b"/dev");
+    fs::set_root(disk_root.clone());
+    fs::set_root_mount_info(label.as_bytes(), fstype_name);
+    if disk_root.lookup(b"dev").is_err() {
+        let _ = disk_root.create(b"dev", fs::S_IFDIR | 0o755, 0);
+    }
+    let _ = fs::mount(b"/dev", devdir, "devtmpfs", b"devtmpfs");
+    ROOT_MOUNTED.store(true, core::sync::atomic::Ordering::Release);
+    println!("ferrite: mounted root {} ({})", label, fstype_name);
+}
+
+/// Hardware fallback: try every plausible root device until one mounts and
+/// actually contains our userspace. Real disks are named nvme0n1/sda/...
+/// depending on the controller, so a literal root=/dev/... from the image
+/// cmdline cannot be trusted outside qemu.
+fn mount_root_auto(root_fstype: &'static str, devdir: alloc::sync::Arc<dyn fs::Inode>) -> bool {
+    for name in ["nvme0n1p2", "nvme1n1p2", "sda2", "sdb2", "sdc2", "sda1", "nvme0n1p1", "sdb1"] {
+        let Ok(dev) = blk::lookup_by_path(alloc::format!("/dev/{}", name).as_bytes()) else {
+            continue;
+        };
+        let mounted = match root_fstype {
+            "ext4" => fs::ext4::mount(dev),
+            "vfat" | "fat32" => fs::fat32::mount(dev),
+            _ => return false,
+        };
+        if let Ok(r) = mounted {
+            let looks_right = r.lookup(b"bin/aetheris").is_ok() || r.lookup(b"bin/init2").is_ok();
+            if looks_right {
+                let _ = fs::umount(b"/dev");
+                fs::set_root(r.clone());
+                // leak a stable 'static label: set_root_mount_info keeps the
+                // reference for the lifetime of the kernel
+                let label: &'static [u8] = alloc::boxed::Box::leak(alloc::format!("/dev/{}", name).into_bytes().into_boxed_slice());
+                fs::set_root_mount_info(label, root_fstype);
+                if r.lookup(b"dev").is_err() {
+                    let _ = r.create(b"dev", fs::S_IFDIR | 0o755, 0);
+                }
+                let _ = fs::mount(b"/dev", devdir, "devtmpfs", b"devtmpfs");
+                ROOT_MOUNTED.store(true, core::sync::atomic::Ordering::Release);
+                println!("ferrite: mounted root /dev/{} ({}) [auto]", name, root_fstype);
+                return true;
+            }
+        }
+        println!("ferrite: root=auto: /dev/{} is not our rootfs, trying next", name);
+    }
+    false
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain(start_info: u64) -> ! {
     console::init();
@@ -188,25 +250,37 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     }
     for d in [&b"dev"[..], b"proc", b"sys", b"tmp", b"run"] { let _ = root.create(d, fs::S_IFDIR | 0o755, 0); }
     let _ = fs::mount(b"/dev", devdir.clone(), "devtmpfs", b"devtmpfs");
-    if let Some(root_dev_path) = root_arg {
-        let dev = blk::lookup_by_path(root_dev_path.as_bytes())
-            .unwrap_or_else(|e| panic!("root={} lookup failed: {:?}", root_dev_path, e));
-        let (disk_root, fstype_name) = match root_fstype {
-            "ext4" => (fs::ext4::mount(dev), "ext4"),
-            "vfat" | "fat32" => (fs::fat32::mount(dev), "vfat"),
-            other => panic!("unsupported rootfstype={}", other),
-        };
-        let disk_root = disk_root
-            .unwrap_or_else(|e| panic!("mount root={} ({}) failed: {:?}", root_dev_path, fstype_name, e));
-        let _ = fs::umount(b"/dev");
-        fs::set_root(disk_root.clone());
-        fs::set_root_mount_info(root_dev_path.as_bytes(), fstype_name);
-        if disk_root.lookup(b"dev").is_err() {
-            let _ = disk_root.create(b"dev", fs::S_IFDIR | 0o755, 0);
+    if let Some(root_arg) = root_arg {
+        // resolve the root device: PARTUUID (stable across nvme/sd naming),
+        // an explicit /dev path, or an auto-scan fallback for real hardware
+        // where the boot disk may be any of nvme*/sda*/usb devices.
+        if let Some(uuid) = root_arg.strip_prefix("PARTUUID=") {
+            match blk::lookup_by_partuuid(uuid) {
+                Ok(dev) => {
+                    mount_root_dev(dev, "/dev (by PARTUUID)", root_fstype, devdir.clone());
+                }
+                Err(e) => {
+                    println!("ferrite: root PARTUUID={} not found ({:?}), falling back to auto-scan", uuid, e);
+                    if !mount_root_auto(root_fstype, devdir.clone()) {
+                        panic!("root=PARTUUID={} not found and no candidate device mounts as {} — blk devices: {:?}", uuid, root_fstype, blk::list_devices());
+                    }
+                }
+            }
+        } else if root_arg == "auto" {
+            if !mount_root_auto(root_fstype, devdir.clone()) {
+                panic!("root=auto: no candidate device mounts as {} — blk devices: {:?}", root_fstype, blk::list_devices());
+            }
+        } else {
+            match blk::lookup_by_path(root_arg.as_bytes()) {
+                Ok(dev) => mount_root_dev(dev, root_arg, root_fstype, devdir),
+                Err(e) => {
+                    println!("ferrite: root={} lookup failed ({:?}), falling back to auto-scan", root_arg, e);
+                    if !mount_root_auto(root_fstype, devdir) {
+                        panic!("root={} lookup failed and no candidate device mounts as {} — blk devices: {:?}", root_arg, root_fstype, blk::list_devices());
+                    }
+                }
+            }
         }
-        let _ = fs::mount(b"/dev", devdir, "devtmpfs", b"devtmpfs");
-        ROOT_MOUNTED.store(true, core::sync::atomic::Ordering::Release);
-        println!("ferrite: mounted root {} ({})", root_dev_path, fstype_name);
     }
     tty::init();
     if let Some((rows, cols)) = fb::fbcon_winsize() {

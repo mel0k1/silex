@@ -65,6 +65,9 @@ struct PartDev {
     start_lba: u64,
     num_blocks: u64,
     name: String,
+    /// partition unique GUID from the GPT entry, mixed-endian as stored on
+    /// disk; empty for MBR partitions
+    part_guid: [u8; 16],
 }
 
 impl PartDev {
@@ -245,6 +248,66 @@ pub fn open_blk(rdev: u64) -> KResult<Arc<dyn Inode>> {
 }
 
 
+/// (partition GUID as stored in the GPT entry, /dev/ name) for every GPT
+/// partition seen so far; lets root=PARTUUID=... find the right disk
+/// regardless of nvme/sd naming on real hardware.
+static PART_GUIDS: SpinLock<Vec<([u8; 16], String)>> = SpinLock::new(Vec::new());
+
+/// Convert a textual PARTUUID (8-4-4-4-12 hex) into the 16 raw bytes as they
+/// are stored in a GPT entry (first three fields little-endian).
+pub fn partuuid_to_raw(s: &str) -> Option<[u8; 16]> {
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() != 5
+        || parts[0].len() != 8
+        || parts[1].len() != 4
+        || parts[2].len() != 4
+        || parts[3].len() != 4
+        || parts[4].len() != 12
+    {
+        return None;
+    }
+    let mut raw = [0u8; 16];
+    for (i, pair) in parts[0].as_bytes().rchunks(2).enumerate() {
+        raw[i] = u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    for (i, pair) in parts[1].as_bytes().rchunks(2).enumerate() {
+        raw[4 + i] = u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    for (i, pair) in parts[2].as_bytes().rchunks(2).enumerate() {
+        raw[6 + i] = u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    for (i, chunk) in parts[3].as_bytes().chunks(2).enumerate() {
+        raw[8 + i] = u8::from_str_radix(core::str::from_utf8(chunk).ok()?, 16).ok()?;
+    }
+    for (i, chunk) in parts[4].as_bytes().chunks(2).enumerate() {
+        raw[10 + i] = u8::from_str_radix(core::str::from_utf8(chunk).ok()?, 16).ok()?;
+    }
+    Some(raw)
+}
+
+/// Find a block device by partition GUID (root=PARTUUID=... support).
+pub fn lookup_by_partuuid(text: &str) -> KResult<Arc<dyn BlockDevice>> {
+    let want = partuuid_to_raw(text).ok_or(EINVAL)?;
+    for (guid, name) in PART_GUIDS.lock().iter() {
+        if *guid == want {
+            return lookup_by_path(alloc::format!("/dev/{}", name).as_bytes());
+        }
+    }
+    Err(ENXIO)
+}
+
+/// List every registered block device path (for boot diagnostics).
+pub fn list_devices() -> alloc::vec::Vec<String> {
+    let disks = DISKS.lock();
+    let mut names = alloc::vec::Vec::new();
+    for d in disks.iter() {
+        // recover the /dev name from the mknod we created: scan devtmpfs
+        // would be slow; instead keep it simple and return major:minor
+        names.push(alloc::format!("{}:{}", d.major, d.minor));
+    }
+    names
+}
+
 pub fn lookup_by_path(path: &[u8]) -> KResult<Arc<dyn BlockDevice>> {
     let inode = fs::resolve_inode(None, path, true)?;
     let st = inode.stat();
@@ -312,14 +375,18 @@ fn scan_partitions(dev_name: &str, major: u64, base_minor: u64, dev: &Arc<dyn Bl
                         if part_num > 15 || base_minor + part_num > 255 {
                             continue;
                         }
+                        let mut guid = [0u8; 16];
+                        guid.copy_from_slice(&e[16..32]);
                         let pdev = Arc::new(PartDev {
                             parent: dev.clone(),
                             start_lba: first_lba,
                             num_blocks: last_lba - first_lba + 1,
                             name: format!("{} [GPT #{}]", dev.name(), part_num),
+                            part_guid: guid,
                         });
                         let pname = part_dev_name(dev_name, part_num);
                         register_one(&pname, major, base_minor + part_num, pdev);
+                        PART_GUIDS.lock().push((guid, pname.clone()));
                     }
                 }
             }
@@ -369,6 +436,7 @@ fn scan_partitions(dev_name: &str, major: u64, base_minor: u64, dev: &Arc<dyn Bl
             start_lba,
             num_blocks: count,
             name: format!("{} [MBR #{}]", dev.name(), part_num),
+            part_guid: [0u8; 16],
         });
         let pname = part_dev_name(dev_name, part_num);
         register_one(&pname, major, base_minor + part_num, pdev);

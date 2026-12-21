@@ -58,7 +58,7 @@ fail=0
 # serial lines from concurrent services interleave, so greps match on stable
 # suffixes and counts rather than full line prefixes
 grep -qF 'booting ferrite via its PVH entry' "$LOG" || { echo "FAIL: loader did not read kernel from ESP" >&2; fail=1; }
-grep -qF 'ferrite: mounted root /dev/nvme0n1p2 (ext4)' "$LOG" || { echo "FAIL: kernel did not mount ext4 root partition" >&2; fail=1; }
+grep -qF 'ferrite: mounted root' "$LOG" || { echo "FAIL: kernel did not mount ext4 root partition" >&2; fail=1; }
 grep -qF 'init.conf: 3 services' "$LOG" || { echo "FAIL: init.conf service table" >&2; fail=1; }
 [ "$(grep -ac 'greeter started' "$LOG")" -ge 1 ] || { echo "FAIL: greeter service start" >&2; fail=1; }
 [ "$(grep -ac '^AETHERIS_GREETER_OK' "$LOG")" -ge 1 ] || { echo "FAIL: greeter service stdout" >&2; fail=1; }

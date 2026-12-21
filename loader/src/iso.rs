@@ -81,7 +81,10 @@ fn scan_dir(buf: &[u8]) -> Vec<(u64, u64, Vec<u8>, bool)> {
 
 fn norm_name(raw: &[u8]) -> Vec<u8> {
     let mut v = raw.to_vec();
-    while v.last() == Some(&b'0') && v.len() > 2 && v[v.len() - 2] == b';' {
+    while v.last().is_some_and(|c| c.is_ascii_digit())
+        && v.len() > 2
+        && v[v.len() - 2] == b';'
+    {
         v.truncate(v.len() - 2);
     }
     for c in v.iter_mut() {

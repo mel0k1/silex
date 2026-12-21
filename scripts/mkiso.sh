@@ -48,20 +48,31 @@ for applet in sh cat ls grep dmesg sleep echo uname mount ps; do ln -sf busybox 
 [ -f "$GUEST_INITRD" ] && cp "$GUEST_INITRD" "$WORK/initramfs/initrd.img"
 python3 scripts/makecpio.py "$WORK/initramfs" "$WORK/initramfs.cpio.gz"
 
-# 2. staging tree (uppercase dir names keep the ISO9660 writer simple)
-mkdir -p "$WORK/iso/EFI/BOOT" "$WORK/iso/EFI/FERRITE" "$WORK/iso/BOOT"
+# 2. staging tree (uppercase 8.3 names keep the ISO9660 writer level-1
+# compliant, which Rufus and picky firmware require)
+mkdir -p "$WORK/iso/EFI/BOOT" "$WORK/iso/EFI/FERRITE"
 cp "$LOADER" "$WORK/iso/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL" "$WORK/iso/EFI/FERRITE/ferrite"
 printf 'console=ttyS0 shizoley-test shizoley-guest=/bzImage shizoley-initrd=/initrd.img\n' > "$WORK/iso/EFI/FERRITE/cmdline.txt"
-cp "$WORK/initramfs.cpio.gz" "$WORK/iso/EFI/FERRITE/initramfs.cpio.gz"
+cp "$WORK/initramfs.cpio.gz" "$WORK/iso/EFI/FERRITE/INITRD.GZ"
 
-# 3. El Torito boot image: tiny FAT with the same loader
+# 3. El Torito boot image: tiny FAT with the same loader (CD boot reads the
+# rest of the files from the ISO9660 volume through the loader's own reader)
 rm -f "$WORK/efiboot.img"
 "$MKFAT" -C "$WORK/efiboot.img" 1024
 "$MMD" -i "$WORK/efiboot.img" ::/EFI ::/EFI/BOOT
 "$MCOPY" -i "$WORK/efiboot.img" "$LOADER" ::/EFI/BOOT/BOOTX64.EFI
-cp "$WORK/efiboot.img" "$WORK/iso/BOOT/efiboot.img"
 
-# 4. assemble the ISO
-python3 scripts/makeiso.py "$WORK/iso" "$WORK/efiboot.img" "$OUT" SILEX
+# 4. full ESP partition image appended to the ISO as a GPT partition: makes
+# the file bootable from USB (Rufus / dd), not just from a CD
+rm -f "$WORK/esp.img"
+"$MKFAT" -C "$WORK/esp.img" 69632   # 68 MiB FAT32
+"$MMD" -i "$WORK/esp.img" ::/EFI ::/EFI/BOOT ::/EFI/FERRITE
+"$MCOPY" -i "$WORK/esp.img" "$LOADER" ::/EFI/BOOT/BOOTX64.EFI
+"$MCOPY" -i "$WORK/esp.img" "$KERNEL" ::/EFI/FERRITE/ferrite
+"$MCOPY" -i "$WORK/esp.img" "$WORK/iso/EFI/FERRITE/cmdline.txt" ::/EFI/FERRITE/cmdline.txt
+"$MCOPY" -i "$WORK/esp.img" "$WORK/initramfs.cpio.gz" ::/EFI/FERRITE/initrd.gz
+
+# 5. assemble the ISO + GPT + ESP
+python3 scripts/makeiso.py "$WORK/iso" "$WORK/efiboot.img" "$OUT" SILEX "$WORK/esp.img"
 echo "work dir: $WORK"
