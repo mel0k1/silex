@@ -118,6 +118,63 @@ p1: mov (%eax), %edx
     add %ebx, %eax
     add %ebx, 2(%eax)
     lgdt (%eax)
+    /* early fault guard: real firmware can leave the loader running with
+       no usable IDT once boot services are gone; any exception in the stub
+       or before the kernel's trap::init would triple-fault into an instant
+       reset (the machine boots back into Windows with no message). Install
+       our own IDT so every fault prints to COM1 and paints the screen red. */
+    mov $(early_idtr - KVMA), %eax
+    add %ebx, %eax
+    add %ebx, 2(%eax)
+    movl 88(%esi), %edx        /* start_info->fb_paddr */
+    mov $(early_fb_paddr - KVMA), %edi
+    add %ebx, %edi
+    mov %edx, (%edi)
+    movl 96(%esi), %edx        /* pitch */
+    mov %edx, 8(%edi)
+    movl 104(%esi), %edx       /* width */
+    mov %edx, 16(%edi)
+    movl 112(%esi), %edx       /* height */
+    mov %edx, 24(%edi)
+    movl 120(%esi), %edx       /* bpp */
+    mov %edx, 32(%edi)
+    /* build the early IDT at run time: 32 trampolines (push $vec; jmp
+       ehcommon) in early_idt_gen plus one interrupt gate each in
+       early_idt_tbl. All addresses are staging-relative (+delta); the
+       image copy carries both to the linked base, and IDTR keeps pointing
+       at the staging table whose gates reach staging code via rel32. */
+    mov $(early_idt_tbl - KVMA), %ebp
+    add %ebx, %ebp             /* gate table (staging) */
+    mov $(early_idt_gen - KVMA), %edi
+    add %ebx, %edi             /* trampoline code (staging) */
+    xor %ecx, %ecx             /* vector */
+idtloop: movb $0x68, (%edi)         /* push imm32 (sign-extended in 64-bit) */
+    mov %ecx, %eax
+    mov %eax, 1(%edi)
+    movb $0xE9, 5(%edi)        /* jmp rel32 */
+    mov $(ehcommon - KVMA), %eax
+    add %ebx, %eax             /* ehcommon (staging) */
+    lea 10(%edi), %edx
+    sub %edx, %eax
+    mov %eax, 6(%edi)
+    mov %edi, %eax             /* trampoline address */
+    mov %ecx, %edx
+    shl $4, %edx
+    add %ebp, %edx             /* gate entry */
+    mov %ax, (%edx)
+    movw $0x0008, 2(%edx)
+    movb $0, 4(%edx)
+    movb $0x8E, 5(%edx)
+    mov %ax, 6(%edx)
+    movl $0, 8(%edx)           /* staging lives below 4 GiB */
+    movl $0, 12(%edx)
+    add $10, %edi
+    inc %ecx
+    cmp $32, %ecx
+    jb idtloop
+    mov $(early_idtr - KVMA), %eax
+    add %ebx, %eax
+    lidt (%eax)
     /* far jump through memory: the immediate form would carry the linked
        address, which is wrong while we still run in the staging copy */
     mov $(long_entry - KVMA), %eax
@@ -184,6 +241,107 @@ q1: mov (%eax), %rdx
     movabs $(long_entry - KVMA), %rax   /* now occupied by the copy */
     xor %ebx, %ebx
     jmp *%rax
+    /* 32 long-mode interrupt gates so any early exception lands in the
+       diagnostic handler instead of resetting the machine. */
+ehcommon:
+    cli
+    mov %cr2, %r8
+    mov (%rsp), %r11           /* pushed vector */
+    mov 8(%rsp), %r9           /* error code or RIP depending on vector */
+    mov 16(%rsp), %r10         /* RIP or error code */
+    mov $0x3f8, %dx
+    mov $'E', %al
+    out %al, %dx
+    mov $'F', %al
+    out %al, %dx
+    mov $' ', %al
+    out %al, %dx
+    mov %r11, %rax
+    mov $2, %r11d
+    call phex
+    mov $' ', %al
+    out %al, %dx
+    mov $'R', %al
+    out %al, %dx
+    mov $'I', %al
+    out %al, %dx
+    mov $'P', %al
+    out %al, %dx
+    mov %r10, %rax
+    mov $16, %r11d
+    call phex
+    mov $' ', %al
+    out %al, %dx
+    mov $'C', %al
+    out %al, %dx
+    mov $'2', %al
+    out %al, %dx
+    mov %r8, %rax
+    mov $16, %r11d
+    call phex
+    /* paint the top of the framebuffer red so the fault is visible on a
+       machine without serial (identity map covers only < 4 GiB) */
+    movabs $(early_fb_paddr - KVMA), %rax
+    mov (%rax), %r12
+    movabs $(early_fb_bpp - KVMA), %rax
+    mov (%rax), %rcx
+    cmp $32, %ecx
+    jne 5f
+    test %r12, %r12
+    jz 5f
+    movabs $0x100000000, %rax
+    cmp %rax, %r12
+    jae 5f
+    movabs $(early_fb_pitch - KVMA), %rax
+    mov (%rax), %r13
+    movabs $(early_fb_width - KVMA), %rax
+    mov (%rax), %r14
+    movabs $(early_fb_height - KVMA), %rax
+    mov (%rax), %r15
+    mov $48, %rax
+    cmp %r15, %rax
+    jb 6f
+    mov %r15, %rax
+6:  mov %rax, %r15             /* rows to paint */
+    test %r14, %r14
+    jz 5f
+    mov %r13, %rax
+    shr $3, %rax               /* pitch / 8 */
+    mov %rax, %r13             /* qwords per row */
+    movabs $0xFFFF0000FFFF0000, %rax
+7:  mov %r12, %rdi
+    mov %r13, %rcx
+    rep stosq
+    add %r13, %r13
+    add %r13, %r13
+    add %r13, %r13
+    add %r13, %r12             /* next row: += qwords * 8 */
+    dec %r15
+    jnz 7b
+5:  hlt
+    jmp 5b
+phex:
+    /* print the low %r11d nibbles of %rax as hex to COM1 (%dx = port) */
+    shl $2, %r11d
+    mov $64, %ecx
+    sub %r11d, %ecx
+    mov %r11b, %cl
+    rol %cl, %rax
+phx1:
+    rol $4, %rax
+    mov %rax, %rcx
+    and $0x0F, %cl
+    mov $'0', %al
+    cmp $10, %cl
+    jb phx2
+    add $'a'-'0'-10, %al
+phx2:
+    add %cl, %al
+    out %al, %dx
+    dec %r11d
+    jnz phx1
+    ret
+
 3:  /* second entry: the linked copy, standard boot path */
     mov %esi, %edi             /* start_info for kmain */
     movabs $boot_stack_top, %rsp
@@ -225,6 +383,10 @@ boot_gdtr:
     .quad boot_gdt - KVMA
 
 .section .noinit, "aw", @nobits
+early_idt_tbl:
+    .skip 32 * 16
+early_idt_gen:
+    .skip 32 * 10
 .balign 4096
 .global boot_pd
 boot_pd:
@@ -234,6 +396,16 @@ boot_stack_bottom:
     .skip 65536
 .global boot_stack_top
 boot_stack_top:
+
+    .section .data.boot, "aw"
+early_idtr:
+    .word 32 * 16 - 1
+    .quad early_idt_tbl - KVMA
+early_fb_paddr: .quad 0
+early_fb_pitch: .quad 0
+early_fb_width: .quad 0
+early_fb_height: .quad 0
+early_fb_bpp:   .quad 0
 .text
 "#,
     options(att_syntax)

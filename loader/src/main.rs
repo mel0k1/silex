@@ -91,8 +91,9 @@ fn main() -> Status {
         Ok(p) => boot_kernel(p),
         Err(msg) => {
             println!("ferrite-loader: FAILED: {}", msg);
-            println!("ferrite-loader: returning to the boot menu in 15 s");
-            boot::stall(core::time::Duration::from_secs(15));
+            println!("ferrite-loader: the firmware will boot the next entry (likely your OS) after the hold");
+            println!("ferrite-loader: returning to the boot menu in 60 s - read the error above or take a photo");
+            boot::stall(core::time::Duration::from_secs(60));
             Status::LOAD_ERROR
         }
     }
@@ -276,6 +277,11 @@ fn prepare() -> Result<Prepared, String> {
         si.kernel_dst = lo;
         si.kernel_size = hi - lo;
         si.kernel_delta = staging - lo;
+        si.fb_paddr = FB_PADDR.load(core::sync::atomic::Ordering::Relaxed);
+        si.fb_pitch = FB_PITCH.load(core::sync::atomic::Ordering::Relaxed);
+        si.fb_width = FB_WIDTH.load(core::sync::atomic::Ordering::Relaxed);
+        si.fb_height = FB_HEIGHT.load(core::sync::atomic::Ordering::Relaxed);
+        si.fb_bpp = FB_BPP.load(core::sync::atomic::Ordering::Relaxed);
         if rd_len != 0 {
             let m = &mut *((bootinfo + BI_MODLIST) as *mut pvh::ModEntry);
             m.paddr = rd_pa;
@@ -527,6 +533,12 @@ fn framebuffer(cmdline: &str) -> Option<String> {
         println!("ferrite-loader: GOP {i}: active {w}x{hgt} stride {} {:?} fb {base:#x}", info.stride(), fmt);
         let tag = match fmt { PixelFormat::Bgr => "bgrx", PixelFormat::Rgb => "rgbx", _ => continue };
         if chosen.is_none() && base != 0 {
+            use core::sync::atomic::Ordering;
+            FB_PADDR.store(base, Ordering::Relaxed);
+            FB_PITCH.store(info.stride() as u64, Ordering::Relaxed);
+            FB_WIDTH.store(w as u64, Ordering::Relaxed);
+            FB_HEIGHT.store(hgt as u64, Ordering::Relaxed);
+            FB_BPP.store(32, Ordering::Relaxed);
             let mut s = String::new();
             let _ = write!(s, "efifb={base:#x},{w},{hgt},{},{tag}", info.stride());
             if !seen_dims.is_empty() {
@@ -547,6 +559,14 @@ fn framebuffer(cmdline: &str) -> Option<String> {
     chosen
 }
 
+
+// framebuffer parameters of the GOP mode the loader picked (for the
+// kernel stub's early fault screen)
+static FB_PADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FB_PITCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FB_WIDTH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FB_HEIGHT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FB_BPP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 fn dump_overlapping(lo: u64, hi: u64) {
     let Ok(mm) = boot::memory_map(MemoryType::LOADER_DATA) else { return };

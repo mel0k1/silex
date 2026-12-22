@@ -41,6 +41,13 @@ pub struct StartInfo {
     pub kernel_dst: u64,   // linked physical base
     pub kernel_size: u64,  // image size in bytes
     pub kernel_delta: u64, // src - dst, adjust every "sym - KVMA" address
+    // GOP framebuffer of the mode the loader chose (offsets 88..128), used
+    // by the boot stub's early fault handler to paint the screen red
+    pub fb_paddr: u64,
+    pub fb_pitch: u64,
+    pub fb_width: u64,
+    pub fb_height: u64,
+    pub fb_bpp: u64,
 }
 
 #[repr(C)]

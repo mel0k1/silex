@@ -107,12 +107,6 @@ pub fn read_from_iso(handle: Handle, path_parts: &[&str]) -> Option<Vec<u8>> {
         )
     }
     .ok()?;
-    uefi::println!(
-        "iso probe: block {} last {} present {}",
-        bio.media().block_size(),
-        bio.media().last_block(),
-        bio.media().is_media_present()
-    );
     let root = probe_root(&mut bio)?;
     let mut dir_lba = root;
     for (i, part) in path_parts.iter().enumerate() {
