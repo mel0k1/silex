@@ -68,7 +68,7 @@ fi
 LOG="$DIR/pivot.log"
 rm -f "$LOG"
 ( i=0; while [ $i -lt 150 ] && ! grep -q 'pivot exec' "$LOG" 2>/dev/null; do sleep 2; i=$((i+1)); done; sleep 1; printf 'version\nuname -r\ndmesg >/dev/null; echo PIVOT_DMESG_RC=$?\napis echo PIVOT_APIS_OK\ncat /rootfs.marker\nwc -l /etc/hostname\nmkdir /d1\ntouch /d1/f1\ncp /rootfs.marker /f2\ncat /f2\nls /d1\ndashell /etc/smoke.sh\nrm -r /d1\nrm /f2\nls /d1\nls /f2\npoweroff\n' ) | timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
-    -machine q35 -accel tcg -cpu max -smp "$SMP" -m "$MEM" \
+    -machine q35 -accel tcg -cpu "${QEMU_CPU:-max}" -smp "$SMP" -m "$MEM" \
     -display none -monitor none -serial stdio -no-reboot -nic none \
     -device isa-debug-exit,iobase=0xf4,iosize=4 \
     -drive "id=nv0,file=$DISK_IMG,format=raw,if=none" \

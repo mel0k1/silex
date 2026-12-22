@@ -102,13 +102,24 @@ impl UserFlags {
 }
 
 static XSAVE_SIZE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(512);
-pub const XCR0: u64 = 0b111; 
+pub const XCR0: u64 = 0b111;
+// true when the CPU tracks YMM state and XCR0 bit 2 is enabled
+pub static HAS_AVX_STATE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn xsave_size() -> usize { XSAVE_SIZE.load(Ordering::Relaxed) }
 
 pub fn fpu_init() {
+    // XCR0 may only contain state the CPU actually tracks: on v2 CPUs
+    // without AVX (pre-Westmere) bit 2 makes xsetbv #GP. Gate it on CPUID
+    // so the whole kernel stays honest on the x86-64-v2 floor (Ivy Bridge).
+    let (_, _, ecx1, _) = cpu::cpuid(1, 0);
+    let mut xcr0: u64 = 0b11; // x87 + SSE state, supported by all xsave CPUs
+    if ecx1 & (1 << 26) != 0 && ecx1 & (1 << 28) != 0 {
+        xcr0 = XCR0;
+        HAS_AVX_STATE.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     unsafe {
         cpu::write_cr4(cpu::read_cr4() | (1 << 18));
-        core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") XCR0 as u32, in("edx") 0u32, options(nostack));
+        core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") xcr0 as u32, in("edx") (xcr0 >> 32) as u32, options(nostack));
     }
     let (_, ebx, _, _) = cpu::cpuid(0xd, 0);
     assert!(ebx as usize <= XSAVE_MAX);

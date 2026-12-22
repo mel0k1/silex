@@ -142,7 +142,7 @@ fi
 LOG=build/selfhost-userland/serial.log
 echo "[selfhost-ul] booting ferrite (SMP=$SMP, MEM=$MEM)..."
 timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
-    -machine q35 -accel tcg -cpu max -smp "$SMP" -m "$MEM" \
+    -machine q35 -accel tcg -cpu "${QEMU_CPU:-max}" -smp "$SMP" -m "$MEM" \
     -display none -monitor none -serial stdio -no-reboot -nic none \
     -device isa-debug-exit,iobase=0xf4,iosize=4 \
     -kernel "$KBIN" -initrd build/selfhost-userland/initramfs.cpio \

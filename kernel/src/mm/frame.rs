@@ -412,6 +412,12 @@ pub fn zero_huge_hybrid(pfn: usize, fault_off: usize) {
     const HUGE_BYTES: usize = 512 * PAGE_SIZE;
     const HOT_WIN: usize = 64 * 1024;
     let base = p2v((pfn as u64) << 12);
+    // the AVX path is legal only when the CPU tracks YMM state (set by
+    // fpu_init); a plain v2 CPU would #UD on the first VEX instruction
+    if !crate::task::HAS_AVX_STATE.load(Ordering::Relaxed) {
+        unsafe { core::arch::asm!("rep stosb", inout("rdi") base => _, inout("rcx") HUGE_BYTES => _, in("al") 0u8, options(nostack)) };
+        return;
+    }
     let hot_start = (fault_off & !(HOT_WIN - 1)).min(HUGE_BYTES - HOT_WIN) as u64;
     let hot_end = hot_start + HOT_WIN as u64;
     let end = base + HUGE_BYTES as u64;

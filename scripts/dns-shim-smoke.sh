@@ -87,7 +87,7 @@ rc=0
     printf 'poweroff -f\n'
     sleep 3
 ) | timeout -k 2 "${TIMEOUT:-300}" qemu-system-x86_64 \
-    -machine q35 -accel tcg -cpu max -smp "${SMP:-2}" -m "${MEM:-1G}" -vga std \
+    -machine q35 -accel tcg -cpu "${QEMU_CPU:-max}" -smp "${SMP:-2}" -m "${MEM:-1G}" -vga std \
     -display none -monitor none -serial stdio -no-reboot \
     -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-legacy=on \
     -device isa-debug-exit,iobase=0xf4,iosize=4 -kernel "$FERRITE" -initrd "$vm/root.cpio" \

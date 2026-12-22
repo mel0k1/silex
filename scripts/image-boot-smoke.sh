@@ -42,7 +42,7 @@ rc=0
     sleep 2
     printf 'echo RESPAWN_OK\nuname -r\ncat /proc/version\nsleep 12\npoweroff -f\n'
 ) | timeout -s KILL "$TIMEOUT" "$QEMU" \
-    -machine q35 -accel tcg -cpu max -smp "$SMP" -m "$MEM" \
+    -machine q35 -accel tcg -cpu "${QEMU_CPU:-max}" -smp "$SMP" -m "$MEM" \
     -drive "if=pflash,format=raw,readonly=on,file=$CODE" \
     -drive "if=pflash,format=raw,file=$DIR/vars.fd" \
     -display none -monitor none -serial stdio -no-reboot -nic none \

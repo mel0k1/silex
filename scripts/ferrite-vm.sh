@@ -37,7 +37,7 @@ INIT
 echo "alias ls='ls --color=never'" > "$vm/root/vm-profile"
 chmod 755 "$vm/root/init"
 (cd "$vm/root"; find . | cpio -o -H newc --quiet) > "$vm/root.cpio"
-args=(-machine q35 -accel tcg -cpu max -smp "${SMP:-2}" -m "${MEM:-1G}" -vga std
+args=(-machine q35 -accel tcg -cpu "${QEMU_CPU:-max}" -smp "${SMP:-2}" -m "${MEM:-1G}" -vga std
       -display none -monitor none -serial stdio -no-reboot -nic none
       -device isa-debug-exit,iobase=0xf4,iosize=4 -kernel "$FERRITE" -initrd "$vm/root.cpio")
 rc=0

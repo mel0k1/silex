@@ -198,6 +198,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     arch::trap::init();
     arch::smp::init_cpu_local(0);
     task::fpu_init();
+    mm::uaccess::init();
     time::init();
     random::init();
     mm::vm::init();

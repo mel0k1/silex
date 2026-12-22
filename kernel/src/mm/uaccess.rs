@@ -6,21 +6,50 @@ use core::arch::global_asm;
 use crate::errno::*;
 use super::USER_END;
 
+/// set by init() when the CPU implements SMAP: clac/stac #UD on pre-Haswell
+/// CPUs (Ivy Bridge), and without SMAP the AC flag has no effect on ring0
+/// user access, so the gated macro is a plain no-op there
+#[unsafe(no_mangle)]
+pub static UACCESS_SMAP: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+pub fn init() {
+    let (max_leaf, _, _, _) = crate::arch::cpu::cpuid(0, 0);
+    if max_leaf >= 7 {
+        let (_, ebx, _, _) = crate::arch::cpu::cpuid(7, 0);
+        if ebx & (1 << 19) != 0 {
+            UACCESS_SMAP.store(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 global_asm!(r#"
 .text
+/* clac/stac only when the CPU has SMAP (see UACCESS_SMAP) */
+.macro SMAP_STAC
+    cmpb $0, UACCESS_SMAP(%rip)
+    je 88f
+    stac
+88:
+.endm
+.macro SMAP_CLAC
+    cmpb $0, UACCESS_SMAP(%rip)
+    je 88f
+    clac
+88:
+.endm
 .global uaccess_copy
 uaccess_copy:
     mov %rdx, %rcx
-    stac
+    SMAP_STAC
 .global uaccess_insn
 uaccess_insn:
     rep movsb
-    clac
+    SMAP_CLAC
     xor %eax, %eax
     ret
 .global uaccess_fixup
 uaccess_fixup:
-    clac
+    SMAP_CLAC
     mov %rcx, %rax
     ret
 
@@ -28,16 +57,16 @@ uaccess_fixup:
 .global uaccess_copy_nofault
 uaccess_copy_nofault:
     mov %rdx, %rcx
-    stac
+    SMAP_STAC
 .global uaccess_nofault_insn
 uaccess_nofault_insn:
     rep movsb
-    clac
+    SMAP_CLAC
     xor %eax, %eax
     ret
 .global uaccess_nofault_fixup
 uaccess_nofault_fixup:
-    clac
+    SMAP_CLAC
     mov $1, %eax
     ret
 
@@ -48,7 +77,7 @@ uaccess_copy_runs_nofault:
     jz 2f
     mov %rsi, %r8
     mov %rdx, %r9
-    stac
+    SMAP_STAC
 1:  mov (%r8), %rsi
     mov 8(%r8), %rcx
 .global uaccess_runs_nofault_insn
@@ -57,12 +86,12 @@ uaccess_runs_nofault_insn:
     add $16, %r8
     dec %r9
     jnz 1b
-    clac
+    SMAP_CLAC
 2:  xor %eax, %eax
     ret
 .global uaccess_runs_nofault_fixup
 uaccess_runs_nofault_fixup:
-    clac
+    SMAP_CLAC
     mov $1, %eax
     ret
 
@@ -70,23 +99,23 @@ uaccess_runs_nofault_fixup:
 .global uaccess_clear
 uaccess_clear:
     xor %eax, %eax
-    stac
+    SMAP_STAC
 .global uaccess_clear_s
 uaccess_clear_s:
     cmp $1, %rsi
     jne 1f
     movb $0, (%rdi)
-    clac
+    SMAP_CLAC
     ret
 1:  mov %rsi, %rcx
     rep stosb
 .global uaccess_clear_e
 uaccess_clear_e:
-    clac
+    SMAP_CLAC
     ret
 .global uaccess_clear_fixup
 uaccess_clear_fixup:
-    clac
+    SMAP_CLAC
     mov $1, %eax
     ret
 
@@ -95,16 +124,16 @@ uaccess_clear_fixup:
 uaccess_cmpxchg32:
     mov %esi, %eax
     xor %ecx, %ecx
-    stac
+    SMAP_STAC
 .global uaccess_cmpxchg_insn
 uaccess_cmpxchg_insn:
     lock cmpxchg %edx, (%rdi)
-    clac
+    SMAP_CLAC
     mov %rcx, %rdx
     ret
 .global uaccess_cmpxchg_fixup
 uaccess_cmpxchg_fixup:
-    clac
+    SMAP_CLAC
     mov $1, %edx
     ret
 "#, options(att_syntax));
