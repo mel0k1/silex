@@ -184,16 +184,32 @@ fn prepare() -> Result<Prepared, String> {
     let lo = elf.loads().map(|s| s.paddr).min().ok_or("kernel has no PT_LOAD segments")? & !(PAGE - 1);
     let hi = elf.loads().map(|s| s.paddr + s.memsz).max().unwrap().next_multiple_of(PAGE);
     let pages = ((hi - lo) / PAGE) as usize;
-    if boot::allocate_pages(AllocateType::Address(lo), MemoryType::LOADER_DATA, pages).is_err() {
+    // The kernel is linked at a fixed physical base (0x200000) but real
+    // firmware frequently loads this loader into exactly that range, so
+    // asking for the linked address fails. Stage the image high instead
+    // (MaxAddress allocates top-down below 4 GiB) and let the boot stub
+    // copy it to its linked base after ExitBootServices frees the memory.
+    // prefer the linked location when the firmware can give it (qemu/OVMF),
+    // which makes the stub's delta zero and the self-copy a no-op
+    // Prefer the linked location when the firmware can give it (qemu/OVMF,
+    // delta == 0, the stub's self-copy becomes a no-op); real hardware
+    // usually refuses because the loader image sits there and gets the
+    // staged path below.
+    let staging = match boot::allocate_pages(AllocateType::Address(lo), MemoryType::LOADER_DATA, pages) {
+        Ok(p) => p.as_ptr() as u64,
+        Err(_) => alloc_below_4g(pages, MemoryType::LOADER_DATA, "kernel staging")?,
+    };
+    // delta == 0 (staging == lo) is the legitimate in-place case
+    if staging != lo && staging < hi && staging + (hi - lo) > lo {
         dump_overlapping(lo, hi);
-        return Err(alloc::format!("kernel needs physical {lo:#x}-{hi:#x}, which the firmware will not give us (see the map above)"));
+        return Err(alloc::format!("kernel staging {staging:#x}-{:#x} overlaps the linked image {lo:#x}-{hi:#x}", staging + (hi - lo)));
     }
-    unsafe { core::ptr::write_bytes(lo as *mut u8, 0, (hi - lo) as usize) };
+    unsafe { core::ptr::write_bytes(staging as *mut u8, 0, (hi - lo) as usize) };
     for s in elf.loads() {
         let src = elf.bytes(&s)?;
-        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), s.paddr as *mut u8, src.len()) };
+        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), (staging + (s.paddr - lo)) as *mut u8, src.len()) };
     }
-    println!("ferrite-loader: kernel at {lo:#x}-{hi:#x}, PVH entry {entry:#x}");
+    println!("ferrite-loader: kernel staged {staging:#x}-{:#x}, will land at {lo:#x}-{hi:#x}, PVH entry {entry:#x}", staging + (hi - lo));
     drop(kernel);
 
     
@@ -256,6 +272,10 @@ fn prepare() -> Result<Prepared, String> {
         si.cmdline_paddr = bootinfo + BI_CMDLINE;
         si.rsdp_paddr = rsdp.unwrap_or(0);
         si.memmap_paddr = bootinfo + BI_MEMMAP;
+        si.kernel_src = staging;
+        si.kernel_dst = lo;
+        si.kernel_size = hi - lo;
+        si.kernel_delta = staging - lo;
         if rd_len != 0 {
             let m = &mut *((bootinfo + BI_MODLIST) as *mut pvh::ModEntry);
             m.paddr = rd_pa;
@@ -272,11 +292,13 @@ fn prepare() -> Result<Prepared, String> {
     let tramp_page = alloc_below_4g(1, MemoryType::LOADER_CODE, "trampoline")?;
     make_executable(tramp_page);
 
-    Ok(Prepared { entry, tramp_page, bootinfo, bootinfo_len, memmap_cap })
+    // jump target: the staged copy's entry point (linked base is lo)
+    Ok(Prepared { entry: (staging + (entry as u64 - lo)) as u32, tramp_page, bootinfo, bootinfo_len, memmap_cap })
 }
 
 fn boot_kernel(p: Prepared) -> ! {
     println!("ferrite-loader: exiting boot services and jumping to {:#x}", p.entry);
+
     
     
     

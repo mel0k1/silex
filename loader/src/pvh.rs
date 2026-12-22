@@ -31,6 +31,16 @@ pub struct StartInfo {
     pub memmap_paddr: u64,
     pub memmap_entries: u32,
     pub reserved: u32,
+    // kernel relocation (offsets 56..88; read by the boot stub in 32-bit
+    // mode before paging is on, all values < 4 GiB):
+    // the kernel is linked at a fixed physical address (0x200000) which real
+    // firmware often cannot give (the loader image itself sits there), so
+    // the loader stages the image somewhere high and the stub copies it to
+    // its linked location after ExitBootServices freed the memory.
+    pub kernel_src: u64,   // staging physical address
+    pub kernel_dst: u64,   // linked physical base
+    pub kernel_size: u64,  // image size in bytes
+    pub kernel_delta: u64, // src - dst, adjust every "sym - KVMA" address
 }
 
 #[repr(C)]

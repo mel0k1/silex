@@ -85,6 +85,9 @@ tramp_compat:
     mov %eax, %cr0
 
     /* Enter the kernel: EBX = start_info, everything else is scratch. */
+    mov $0x3f8, %edx
+    mov $'0', %al
+    out %al, %dx
     mov %ebp, %eax
     xor %ecx, %ecx
     xor %edx, %edx
