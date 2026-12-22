@@ -212,7 +212,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     console::port80(0x30);
     pci::init(bi.rsdp, &bi.low[..bi.nlow]);
     let (np, nf) = mm::frame::stats();
-    println!("ferrite: {} MiB RAM ({} MiB free), TSC {} MHz, {} CPU(s)",
+    println!("ferrite v{}: {} MiB RAM ({} MiB free), TSC {} MHz, {} CPU(s)",
+        env!("CARGO_PKG_VERSION"),
         np * 4 / 1024, nf * 4 / 1024, time::tsc_khz() / 1000, cpus.len().max(1));
     println!("cmdline: {}", bi.cmdline);
 
@@ -414,6 +415,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     }
     let cpu = arch::gdt::cpu_id_safe();
     println!("\n================ KERNEL PANIC (CPU {}) ================", cpu);
+    println!("ferrite kernel v{}", env!("CARGO_PKG_VERSION"));
     println!("{}", info);
     
     time::print_watchdog_snapshot();
@@ -448,6 +450,10 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     if cl.split(' ').any(|a| a == "ferrite.panic_halt") {
         println!("ferrite: HALTED after panic (ferrite.panic_halt set)");
         loop { cpu::halt() }
+    }
+    let lastpf = crate::mm::vm::LAST_KPF_ADDR.load(core::sync::atomic::Ordering::Relaxed);
+    if lastpf >= crate::mm::PHYS_OFFSET && lastpf < crate::mm::PHYS_OFFSET + (512u64 << 30) {
+        crate::mm::paging::print_physmap_debug(lastpf);
     }
     println!("ferrite: rebooting in 5s after panic (log saved to /var/log/ferrite-panic.log)...");
     let deadline = time::now().saturating_add(5_000_000_000);

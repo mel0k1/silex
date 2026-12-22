@@ -48,7 +48,7 @@ pub fn print_physmap_debug(addr: u64) {
     }
     let (meta_va, npages) = crate::mm::frame::meta_debug();
     let meta_phys = meta_va.wrapping_sub(crate::mm::PHYS_OFFSET);
-    let pfn_guess = if addr >= meta_va { (addr - meta_va) / 8 } else { usize::MAX };
+    let pfn_guess = if addr >= meta_va { (addr - meta_va) / 8 } else { u64::MAX };
     crate::println!(
         "physmap dbg: va={:#x} cr3={:#x} pml4[256]={:#x} pdpt[4..9]={:#x},{:#x},{:#x},{:#x},{:#x},{:#x} pdpe1gb={} META={:#x} NPAGES={} pfn?={}",
         addr, cr3, p256, pd[0], pd[1], pd[2], pd[3], pd[4], pd[5],

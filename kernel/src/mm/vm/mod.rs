@@ -14,6 +14,8 @@ use crate::sync::SleepRwLock;
 use super::paging::{self, table, A, ADDR_MASK, D, NX, P, PCD, PS, PWT, U, W};
 use super::{frame, page_ptr, PAGE_SIZE, USER_END};
 
+pub static LAST_KPF_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub use crate::uapi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
 pub const MAP_32BIT: u32 = 0x40;
 pub const MAP_GROWSDOWN: u32 = 0x100;
@@ -1573,6 +1575,7 @@ pub fn page_fault(f: &mut TrapFrame) {
         return;
     }
     crate::println!("kernel #PF addr={:#x} rip={:#x} rsp={:#x} rbp={:#x} rdi={:#x} err={:#x}", addr, f.rip, f.rsp, f.rbp, f.rdi, f.err);
+    crate::mm::vm::LAST_KPF_ADDR.store(addr, core::sync::atomic::Ordering::Relaxed);
     if addr >= crate::mm::PHYS_OFFSET && addr < crate::mm::PHYS_OFFSET + (512u64 << 30) {
         crate::mm::paging::print_physmap_debug(addr);
     }
