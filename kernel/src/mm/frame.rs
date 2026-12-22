@@ -252,6 +252,24 @@ pub fn init(regions: &[(u64, u64)]) {
 pub fn init_high(regions: &[(u64, u64)]) {
     let mut b = BUDDY.lock();
     let mut skip_high = (0usize, 0usize);
+    // every GiB we are about to hand out must be present in the live physmap;
+    // a missing 1-GiB page above 4 GiB would fault on the first high alloc
+    let mut high_ok = true;
+    let mut bad_gi = 0usize;
+    for r in regions {
+        if r.1 <= 4u64 << 30 { continue }
+        let mut gi = (r.0.max(4u64 << 30) >> 30) as usize;
+        let top = ((r.1 - 1) >> 30) as usize;
+        while gi <= top {
+            if !crate::mm::paging::physmap_present((gi as u64) << 30) { high_ok = false; bad_gi = gi; break }
+            gi += 1;
+        }
+        if !high_ok { break }
+    }
+    if !high_ok {
+        println!("frame: high memory GiB {} has no physmap entry - leaving it unusable", bad_gi);
+        return;
+    }
     if unsafe { DEFERRED_HIGH_META } {
         let full_np = unsafe { FULL_NPAGES };
         let full_bytes = full_np * core::mem::size_of::<PageMeta>();
@@ -312,7 +330,14 @@ fn add_range_uncounted(b: &mut Buddy, mut s: usize, e: usize) {
 }
 
 #[inline]
-pub fn meta(pfn: usize) -> &'static PageMeta { unsafe { &*META.add(pfn) } }
+pub fn meta(pfn: usize) -> &'static PageMeta {
+    let np = unsafe { NPAGES };
+    if pfn >= np {
+        panic!("frame: meta(pfn={pfn}) beyond NPAGES={np} (deferred={} full={})",
+            unsafe { DEFERRED_HIGH_META }, unsafe { FULL_NPAGES });
+    }
+    unsafe { &*META.add(pfn) }
+}
 
 
 

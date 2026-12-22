@@ -19,6 +19,18 @@ static mut KERNEL_PML4: u64 = 0;
 #[inline(always)]
 pub fn table(pa: u64) -> &'static mut [u64; 512] { unsafe { &mut *(p2v(pa) as *mut [u64; 512]) } }
 
+/// true when the physmap covers `pa` with a present upper entry (PML4 slot
+/// 256 -> PDPT GiB index); used by frame::init_high before it touches high
+/// memory through the physmap
+pub fn physmap_present(pa: u64) -> bool {
+    let pml4_pa = crate::arch::cpu::read_cr3() & !0xfff;
+    let pml4 = unsafe { &*(p2v(pml4_pa) as *const [u64; 512]) };
+    if pml4[256] & 1 == 0 { return false }
+    let gi = ((pa >> 30) & 0x1ff) as usize; // 512 GiB per PML4 slot
+    let pdpt = unsafe { &*(p2v(pml4[256] & !0xfff) as *const [u64; 512]) };
+    pdpt[gi] & 1 != 0
+}
+
 unsafe extern "C" { static boot_pml4: [u64; 512]; static mut boot_pd: [u64; 2048]; }
 
 
@@ -84,7 +96,13 @@ pub fn init(max_phys: u64, ram: &[(u64, u64)], acpi: &[(u64, u64)], initrd: (u64
     let kr = crate::mm::kernel_phys_range();
     let rsdp_range = if rsdp != 0 { (rsdp & !0xfff, (rsdp & !0xfff) + 4096) } else { (0, 0) };
     let extra = [kr, (initrd.0, initrd.0.saturating_add(initrd.1)), rsdp_range];
-    let gib = max_phys.max(4 << 30).div_ceil(1 << 30);
+    // trust the actual ranges, not the caller's max_phys: the physmap must
+    // cover every GiB that RAM/ACPI/initrd reaches, or the first high-frame
+    // touch faults on machines with memory above 4 GiB
+    let range_top = ram.iter().chain(acpi.iter()).map(|r| r.1).max().unwrap_or(0)
+        .max(initrd.0.saturating_add(initrd.1))
+        .max(kr.1);
+    let gib = max_phys.max(range_top).max(4 << 30).div_ceil(1 << 30);
     assert!(gib <= 512);
     let pdpt = alloc_pt_pa("pdpt");
     let pt = table(pdpt);
@@ -114,6 +132,11 @@ pub fn init(max_phys: u64, ram: &[(u64, u64)], acpi: &[(u64, u64)], initrd: (u64
             pt[i] = lo | P | W | PS | G | NX;
         }
     }
+    let mut gib_pages = 0usize;
+    for i in 4..gib as usize {
+        if pt[i] & P != 0 { gib_pages += 1; }
+    }
+    println!("paging: physmap spans {} GiB, {} 1-GiB pages above 4 GiB", gib, gib_pages);
     t[256] = pdpt | P | W;
     
     for i in 257..511 {
