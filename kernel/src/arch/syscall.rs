@@ -60,6 +60,7 @@ syscall_entry:
     pop %rdi
     mov 40(%rsp), %rsp    /* frame.rsp, 40 bytes above frame.vector */
     swapgs
+    andq $~0x4000, %r11   /* sysret loads RFLAGS from R11: clear NT */
     sysretq
 9:  jmp trap_return
 "#, options(att_syntax));

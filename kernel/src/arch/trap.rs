@@ -92,7 +92,8 @@ trap_return:
     testb $3, 8(%rsp)
     jz 2f
     swapgs
-2:  iretq
+2:  andq $~0x4000, 16(%rsp)   /* rflags sits 16 above rip at this point; clear NT: IRET with NT set attempts a hardware task switch and #GPs on the TSS selector */
+    iretq
 "#, options(att_syntax));
 
 #[repr(C, packed)]
