@@ -1573,6 +1573,9 @@ pub fn page_fault(f: &mut TrapFrame) {
         return;
     }
     crate::println!("kernel #PF addr={:#x} rip={:#x} rsp={:#x} rbp={:#x} rdi={:#x} err={:#x}", addr, f.rip, f.rsp, f.rbp, f.rdi, f.err);
+    if addr >= crate::mm::PHYS_OFFSET && addr < crate::mm::PHYS_OFFSET + (512u64 << 30) {
+        crate::mm::paging::print_physmap_debug(addr);
+    }
     let mut bp = f.rbp;
     for i in 0..12 {
         if bp < crate::mm::PHYS_OFFSET || bp & 7 != 0 { break }

@@ -28,13 +28,40 @@ pub fn physmap_present(pa: u64) -> bool {
     if pml4[256] & 1 == 0 { return false }
     let gi = ((pa >> 30) & 0x1ff) as usize; // 512 GiB per PML4 slot
     let pdpt = unsafe { &*(p2v(pml4[256] & !0xfff) as *const [u64; 512]) };
-    pdpt[gi] & 1 != 0
+    let e = pdpt[gi];
+    if e & 1 == 0 { return false }
+    // a 1-GiB entry (PS=1) is unusable when the CPU has no PDPE1GB support
+    if e & (1 << 7) != 0 && !unsafe { HAS_PDPE1GB.load(core::sync::atomic::Ordering::Relaxed) } { return false }
+    true
+}
+
+/// raw page-table + frame-meta state, printed from the kernel #PF handler so
+/// one photo of the panic screen pins down the whole physmap story
+pub fn print_physmap_debug(addr: u64) {
+    let cr3 = crate::arch::cpu::read_cr3() & !0xfff;
+    let pml4 = unsafe { &*(p2v(cr3) as *const [u64; 512]) };
+    let p256 = pml4[256];
+    let mut pd = [0u64; 6];
+    if p256 & 1 != 0 {
+        let pdpt = unsafe { &*(p2v(p256 & !0xfff) as *const [u64; 512]) };
+        for i in 0..6 { pd[i] = pdpt[4 + i]; }
+    }
+    let (meta_va, npages) = crate::mm::frame::meta_debug();
+    let meta_phys = meta_va.wrapping_sub(crate::mm::PHYS_OFFSET);
+    let pfn_guess = if addr >= meta_va { (addr - meta_va) / 8 } else { usize::MAX };
+    crate::println!(
+        "physmap dbg: va={:#x} cr3={:#x} pml4[256]={:#x} pdpt[4..9]={:#x},{:#x},{:#x},{:#x},{:#x},{:#x} pdpe1gb={} META={:#x} NPAGES={} pfn?={}",
+        addr, cr3, p256, pd[0], pd[1], pd[2], pd[3], pd[4], pd[5],
+        unsafe { HAS_PDPE1GB.load(core::sync::atomic::Ordering::Relaxed) },
+        meta_phys, npages, pfn_guess
+    );
 }
 
 unsafe extern "C" { static boot_pml4: [u64; 512]; static mut boot_pd: [u64; 2048]; }
 
 
 static PCIDS: crate::sync::SpinLock<[u64; 64]> = crate::sync::SpinLock::new([0; 64]);
+pub static HAS_PDPE1GB: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static HAS_PCID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static HAS_INVPCID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub const CR3_NOFLUSH: u64 = 1 << 63;
@@ -125,18 +152,34 @@ pub fn init(max_phys: u64, ram: &[(u64, u64)], acpi: &[(u64, u64)], initrd: (u64
         pt[g] = pd_pa | P | W;
     }
     
+    let (_, _, _, edx8k) = cpu::cpuid(0x80000001, 0);
+    let pdpe1gb = (edx8k & (1 << 26)) != 0;
+    unsafe { HAS_PDPE1GB.store(pdpe1gb, core::sync::atomic::Ordering::Relaxed) }
+    let mut covered = 0usize;
     for i in 4..gib as usize {
         let lo = (i as u64) << 30;
         let hi = lo + (1 << 30);
         if overlaps_any(lo, hi, ram) || overlaps_any(lo, hi, acpi) || overlaps_any(lo, hi, &extra) {
-            pt[i] = lo | P | W | PS | G | NX;
+            if pdpe1gb {
+                pt[i] = lo | P | W | PS | G | NX;
+            } else {
+                // CPU rejects 1-GiB pages: fall back to 2-MiB pages via a PD,
+                // the same encoding that already works below 4 GiB
+                let pd_pa = alloc_pt_pa("pd-hi");
+                let pd = table(pd_pa);
+                for m in 0..512usize {
+                    let mlo = lo + ((m as u64) << 21);
+                    let mhi = mlo + (2 << 20);
+                    if overlaps_any(mlo, mhi, ram) || overlaps_any(mlo, mhi, acpi) || overlaps_any(mlo, mhi, &extra) {
+                        pd[m] = mlo | P | W | PS | G | NX;
+                    }
+                }
+                pt[i] = pd_pa | P | W;
+            }
+            covered += 1;
         }
     }
-    let mut gib_pages = 0usize;
-    for i in 4..gib as usize {
-        if pt[i] & P != 0 { gib_pages += 1; }
-    }
-    println!("paging: physmap spans {} GiB, {} 1-GiB pages above 4 GiB", gib, gib_pages);
+    println!("paging: physmap spans {} GiB, {} covered above 4 GiB, pdpe1gb={}", gib, covered, pdpe1gb);
     t[256] = pdpt | P | W;
     
     for i in 257..511 {

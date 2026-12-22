@@ -330,6 +330,8 @@ fn add_range_uncounted(b: &mut Buddy, mut s: usize, e: usize) {
 }
 
 #[inline]
+pub fn meta_debug() -> (u64, usize) { unsafe { (META as u64, NPAGES) } }
+
 pub fn meta(pfn: usize) -> &'static PageMeta {
     let np = unsafe { NPAGES };
     if pfn >= np {
