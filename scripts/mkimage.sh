@@ -63,7 +63,7 @@ GUEST_ARGS=""
 if [ -f "$R/build/guest/bzImage" ] && [ -f "$R/build/guest/initrd.img" ]; then
     GUEST_ARGS="shizoley-guest=/boot/guest/bzImage shizoley-initrd=/boot/guest/initrd.img"
 fi
-printf 'root=PARTUUID=%s init=/bin/aetheris console=ttyS0 shizoley-test %s\n' "$ROOT_UUID" "$GUEST_ARGS" > "$WORK/cmdline.txt"
+printf 'root=PARTUUID=%s init=/bin/aetheris console=ttyS0 shizoley-test %s%s%s\n' "$ROOT_UUID" "$GUEST_ARGS" "${RW_GRANT:+ nvme.rw=PARTUUID=$ROOT_UUID}" "${EXTRA_CMDLINE:+ $EXTRA_CMDLINE}" > "$WORK/cmdline.txt"
 "$MCOPY" -i "$ESP" "$WORK/cmdline.txt" ::/EFI/ferrite/cmdline.txt
 
 # 3. ext4 root seeded from a host directory (same set the pivot smoke runs)

@@ -71,22 +71,38 @@ static PANIC_DEPTH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU3
 
 
 
-pub fn persist_log(path: &[u8], extra: &str) {
-    if !ROOT_MOUNTED.load(core::sync::atomic::Ordering::Acquire) { return }
+pub fn persist_log(path: &[u8], extra: &str) -> bool {
+    persist_log_q(path, extra, false)
+}
+
+/// Same as persist_log but reports each step - used by the panic-log-test
+/// boot flag to verify the save path on a live boot.
+pub fn persist_log_q(path: &[u8], extra: &str, verbose: bool) -> bool {
+    if !ROOT_MOUNTED.load(core::sync::atomic::Ordering::Acquire) {
+        if verbose { println!("ferrite: panic-log save: root not mounted"); }
+        return false
+    }
     let mut data = console::kmsg_snapshot();
     if !extra.is_empty() {
         data.extend_from_slice(extra.as_bytes());
     }
-    if data.is_empty() { return }
+    if verbose { println!("ferrite: panic-log save: snapshot {} bytes", data.len()); }
+    if data.is_empty() { return false }
     let root = fs::root();
-    let Ok(var) = root.lookup(b"var").or_else(|_| root.create(b"var", fs::S_IFDIR | 0o755, 0)) else { return };
-    let Ok(log) = var.lookup(b"log").or_else(|_| var.create(b"log", fs::S_IFDIR | 0o755, 0)) else { return };
+    let var = match root.lookup(b"var").or_else(|_| root.create(b"var", fs::S_IFDIR | 0o755, 0)) {
+        Ok(v) => v,
+        Err(e) => { if verbose { println!("ferrite: panic-log save: mkdir /var failed: {:?}", e); } return false }
+    };
+    let log = match var.lookup(b"log").or_else(|_| var.create(b"log", fs::S_IFDIR | 0o755, 0)) {
+        Ok(l) => l,
+        Err(e) => { if verbose { println!("ferrite: panic-log save: mkdir /var/log failed: {:?}", e); } return false }
+    };
     let name = path.rsplit(|&b| b == b'/').next().unwrap_or(b"ferrite-panic.log");
     let file = match log.lookup(name) {
         Ok(f) => { let _ = f.truncate(0); f }
         Err(_) => match log.create(name, fs::S_IFREG | 0o644, 0) {
             Ok(f) => f,
-            Err(_) => return,
+            Err(e) => { if verbose { println!("ferrite: panic-log save: create file failed: {:?}", e); } return false }
         }
     };
     let mut off = 0usize;
@@ -95,7 +111,78 @@ pub fn persist_log(path: &[u8], extra: &str) {
         if n == 0 { break }
         off += n;
     }
+    if verbose { println!("ferrite: panic-log save: wrote {} bytes", off); }
+    if off < data.len() { return false }
     let _ = fs::ext4::sync_all(true);
+    true
+}
+
+/// A panic from a previous boot leaves /var/log/ferrite-panic.log on the real
+/// root, but the console only keeps the last screenful and cannot scroll, so
+/// the head of the panic (the exception line and the first backtrace frames)
+/// is lost before anyone can photograph it. Before any kthread runs, print
+/// the saved log paged - one page, a 5 second pause, next page - then rotate
+/// it to ferrite-panic.log.1 so each panic is shown exactly once.
+fn cmdline_has(flag: &str) -> bool {
+    cmdline().split(' ').any(|a| a == flag)
+}
+
+fn dump_saved_panic_log() {
+    let verbose = cmdline_has("panic-log-test");
+    let root = fs::root();
+    let Ok(var) = root.lookup(b"var") else { if verbose { println!("ferrite: panic-log replay: no /var"); } return };
+    let Ok(log) = var.lookup(b"log") else { if verbose { println!("ferrite: panic-log replay: no /var/log"); } return };
+    let Ok(f) = log.lookup(b"ferrite-panic.log") else { if verbose { println!("ferrite: panic-log replay: no /var/log/ferrite-panic.log"); } return };
+    let size = f.stat().size.min(96 * 1024) as usize;
+    if verbose { println!("ferrite: panic-log replay: file found, stat size {}", f.stat().size); }
+    if size == 0 { return }
+    let mut data = alloc::vec![0u8; size];
+    let Ok(n) = f.read_at(0, &mut fs::IoBuf::K(&mut data), None) else { if verbose { println!("ferrite: panic-log replay: read_at failed"); } return };
+    data.truncate(n);
+    if verbose { println!("ferrite: panic-log replay: read {} bytes", n); }
+    if data.is_empty() || data.iter().all(|&b| b == 0 || b == b'\n' || b == b' ' || b == b'\r') { return }
+    // The panic sits at the end of the kernel message buffer; the banner and
+    // early boot lines matter less than the exception itself, so keep the
+    // tail when the log does not fit a few pages.
+    const MAX_LINES: usize = 80;
+    const PAGE_LINES: usize = 18;
+    let mut line_starts = alloc::vec![0usize];
+    for (i, &b) in data.iter().enumerate() {
+        if b == b'\n' && i + 1 < data.len() { line_starts.push(i + 1); }
+    }
+    let last = *line_starts.last().unwrap();
+    let skip = line_starts.len().saturating_sub(MAX_LINES);
+    if skip > 0 {
+        println!("ferrite: saved panic log: {} lines total, showing the last {} (earlier boot lines skipped)", line_starts.len(), MAX_LINES);
+    }
+    println!("ferrite: =========== PANIC LOG FROM THE PREVIOUS BOOT ===========");
+    let mut shown = 0usize;
+    for &s in &line_starts[skip..] {
+        if shown > 0 && shown % PAGE_LINES == 0 && s != last {
+            println!("ferrite: --- next page in 5s ---");
+            let target = time::now() + 5_000_000_000;
+            while time::now() < target { cpu::pause(); }
+        }
+        let end = data[s..].iter().position(|&b| b == b'\n').map(|p| s + p).unwrap_or(data.len());
+        match core::str::from_utf8(&data[s..end]) {
+            Ok(line) => println!("{}", line),
+            Err(_) => println!("{:x?}", &data[s..end]),
+        }
+        shown += 1;
+    }
+    println!("ferrite: ================= END OF SAVED PANIC LOG =================");
+    if let Ok(old) = log.lookup(b"ferrite-panic.log.1").or_else(|_| log.create(b"ferrite-panic.log.1", fs::S_IFREG | 0o644, 0)) {
+        let _ = old.truncate(0);
+        let mut off = 0usize;
+        while off < data.len() {
+            let Ok(w) = old.write_at(off as u64, &fs::IoSrc::K(&data[off..]), None) else { break };
+            if w == 0 { break }
+            off += w;
+        }
+    }
+    let _ = f.truncate(0);
+    let _ = fs::ext4::sync_all(true);
+    println!("ferrite: saved panic log rotated to /var/log/ferrite-panic.log.1");
 }
 
 #[cfg(feature = "nvidia")]
@@ -302,6 +389,26 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     task::sched::start_aps(idle_proc, idle_fs, kmm);
     time::enable_watchdog();
     hwmon::init();
+    // Debug aid: write a canned panic through the real persist path so a
+    // boot with panic-log-test exercises the save + paged replay round trip.
+    if bi.cmdline.split(' ').any(|a| a == "panic-log-test") {
+        persist_log_q(
+            b"/var/log/ferrite-panic.log",
+            "exc: rsp=0xffff800043308ff0 rflags=0x10246 nt=0 tf=0 cr2=0xd\n\
+             panicked at kernel/src/task/signal.rs:316:9:\n\
+             kernel exception v14 err=0x6 rip=0xffffffff8043bc88 cs=0x10\n\
+             bt #0: 0xffffffff80203e3b (core::panicking::panic_fmt+0x2b)\n\
+             bt #1: 0xffffffff8030cea4 (task::signal::exception+0x204)\n\
+             bt #2: 0xffffffff8045da1a (trap_handler+0x11a)\n\
+             bt #3: 0xffffffff80366ea9 (shizoley::selftest+0x29)\n\
+             bt #4: 0xffffffff802ca98b (task::kthread::init+0xb)\n\
+             bt #5: 0xffffffff802d9593 (ap_rust_entry+0xc3)\n",
+        true,
+        );
+    }
+    // Show a panic saved by a previous boot before the kthreads that are
+    // most likely to panic again (shizoley selftest, guest boot) get started.
+    dump_saved_panic_log();
     task::kthread::init();
     console::start_tx_kthread();
     usb::start_async_probe();
@@ -432,9 +539,17 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     println!("=======================================================");
     if depth == 0 { inet::panic_netconsole(); }
     
+    let mut panic_log_saved = false;
     if depth == 0 && ROOT_MOUNTED.load(core::sync::atomic::Ordering::Acquire) && fs::ext4::is_panic_safe() {
         let extra = alloc::format!("\n[KERNEL PANIC CPU {}] {}\n", cpu, info);
-        persist_log(b"/var/log/ferrite-panic.log", &extra);
+        panic_log_saved = persist_log(b"/var/log/ferrite-panic.log", &extra);
+    }
+    if depth == 0 {
+        if panic_log_saved {
+            println!("ferrite: panic log saved to /var/log/ferrite-panic.log - it will be printed paged on the next boot");
+        } else {
+            println!("ferrite: panic log NOT saved (root missing, read-only or ext4 not panic-safe)");
+        }
     }
     console::mark_ram_ring_panic();
     power::mark_panic();
@@ -455,7 +570,11 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     if lastpf >= crate::mm::PHYS_OFFSET && lastpf < crate::mm::PHYS_OFFSET + (512u64 << 30) {
         crate::mm::paging::print_physmap_debug(lastpf);
     }
-    println!("ferrite: rebooting in 5s after panic (log saved to /var/log/ferrite-panic.log)...");
+    if panic_log_saved {
+        println!("ferrite: rebooting in 5s after panic (log at /var/log/ferrite-panic.log, replayed on the next boot)...");
+    } else {
+        println!("ferrite: rebooting in 5s after panic (no log on disk - photograph the screen)");
+    }
     let deadline = time::now().saturating_add(5_000_000_000);
     while time::now() < deadline { cpu::pause(); }
     power::reboot();
