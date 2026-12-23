@@ -260,6 +260,12 @@ extern "C" fn ap_rust_entry(cpu_id: u64, apic_id: u64, percpu_ptr: u64, ist_base
     unsafe { gdt::init_percpu(pc, cpu_id as u32, apic_id as u32, df_top, nmi_top, mc_top) };
     trap::load();
     init_cpu_local(cpu_id as u32);
+    // XCR0 and CR4.OSXSAVE are per-CPU: the AP trampoline sets neither, and
+    // fpu_init() only ran on the BSP. With XCR0=0 every xsaveopt64 on this
+    // CPU silently saves no FPU state and the first xrstor64 of a buffer
+    // saved by the BSP faults. Bring this CPU's FPU state up to the same
+    // configuration the BSP booted with before it runs any task.
+    crate::task::fpu_init();
     crate::irq::init_local();
     ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
     AP_ACK.store(cpu_id as u32, Ordering::Release);
