@@ -1410,6 +1410,15 @@ pub fn vcpu_run(handle: u64, ctl: Option<&[u8; 192]>) -> i64 {
     // on every exit, so there is nothing to switch here.
     let first = !g.launched as u32;
     let vcpu_ptr: *mut Vcpu = &mut g.vcpu;
+    {
+        // The VM-exit host-state reload loads TR from the TSS descriptor; on
+        // real silicon a BUSY descriptor (type 0xB after our own ltr) fails
+        // the reload with #GP(err=selector). Mark it available before every
+        // entry - the exit reload marks it busy again. TCG skips this check,
+        // which is why the selftest only crashed on real hardware.
+        let pc = crate::arch::gdt::percpu();
+        pc.gdt[8] = (pc.gdt[8] & !(0xFu64 << 40)) | (0x9u64 << 40);
+    }
     let err = unsafe { vmx_launch_asm(vcpu_ptr, first) };
     g.launched = true;
     let reason = g.vcpu.out[0];

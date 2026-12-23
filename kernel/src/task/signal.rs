@@ -309,8 +309,14 @@ pub fn exception(f: &mut TrapFrame) {
             }
         }
         let cr2 = crate::arch::cpu::read_cr2();
-        panic!("kernel exception v{} err={:#x} rip={:#x} rsp={:#x} cs={:#x} rflags={:#x} cr2={:#x}",
-            f.vector, f.err, f.rip, f.rsp, f.cs, f.rflags, cr2);
+        crate::println!(
+            "exc: rsp={:#x} rflags={:#x} nt={} tf={} cr2={:#x}",
+            f.rsp, f.rflags, (f.rflags >> 14) & 1, (f.rflags >> 8) & 1, cr2
+        );
+        panic!(
+            "kernel exception v{} err={:#x} rip={:#x} cs={:#x}",
+            f.vector, f.err, f.rip, f.cs
+        );
     }
     let (sig, code) = match f.vector {
         0 => (SIGFPE, 1),          

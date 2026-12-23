@@ -18,16 +18,16 @@ pub const IST_STACK_SIZE: usize = 16384;
 pub struct Tss {
     _r0: u32,
     pub rsp: [u64; 3],
-    _r1: u64,
+    _r1: u32, /* 0x1c..0x1f reserved: must stay 4 bytes or the CPU reads IST stacks shifted +4 (non-canonical) */
     pub ist: [u64; 7],
-    _r2: u64,
-    _r3: u16,
+    _r2: [u8; 14], /* 0x58..0x65 reserved, keeps iomap at 0x66 and size at 104 */
     iomap: u16,
 }
+const _: () = assert!(core::mem::size_of::<Tss>() == 104);
 
 impl Tss {
     pub const fn new() -> Self {
-        Self { _r0: 0, rsp: [0; 3], _r1: 0, ist: [0; 7], _r2: 0, _r3: 0, iomap: 104 }
+        Self { _r0: 0, rsp: [0; 3], _r1: 0, ist: [0; 7], _r2: [0; 14], iomap: 104 }
     }
 }
 
