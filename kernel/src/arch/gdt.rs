@@ -51,9 +51,14 @@ pub struct PerCpu {
     pub fpu_owner: u64,           
     pub base_owner: u64,          
     pub active_mm: u64,           
-    pub slice_end: AtomicU64,     
-    pub timer_armed: AtomicU64,   
-    pub watchdog_ns: AtomicU64,   
+    pub slice_end: AtomicU64,
+    pub timer_armed: AtomicU64,
+    pub watchdog_ns: AtomicU64,
+    // the three IST stack tops this CPU's TSS must use (the BSP fills them
+    // in before the SIPI; each is its own 16 KiB allocation)
+    pub ist_df_top: u64,
+    pub ist_nmi_top: u64,
+    pub ist_mc_top: u64,
     
     pub acct_user_ns: AtomicU64,
     pub acct_sys_ns: AtomicU64,
@@ -83,6 +88,7 @@ impl PerCpu {
             idle: 0, prev_drop: 0, fpu_owner: 0, base_owner: 0, active_mm: 0,
             slice_end: AtomicU64::new(u64::MAX), timer_armed: AtomicU64::new(u64::MAX),
             watchdog_ns: AtomicU64::new(0),
+            ist_df_top: 0, ist_nmi_top: 0, ist_mc_top: 0,
             acct_user_ns: AtomicU64::new(0),
             acct_sys_ns: AtomicU64::new(0),
             acct_idle_ns: AtomicU64::new(0),

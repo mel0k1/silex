@@ -127,6 +127,38 @@ fn cmdline_has(flag: &str) -> bool {
     cmdline().split(' ').any(|a| a == flag)
 }
 
+/// Print `data` paged on the console: at most `max_lines` (the tail), in
+/// pages of `page_lines` lines with a `pause_s` second pause between pages.
+/// The console cannot scroll and a disk save is not guaranteed, so both the
+/// panic handler and the next-boot replay go through this.
+fn print_log_paged(data: &[u8], max_lines: usize, page_lines: usize, pause_s: u64, header: &str) {
+    let mut line_starts = alloc::vec![0usize];
+    for (i, &b) in data.iter().enumerate() {
+        if b == b'\n' && i + 1 < data.len() { line_starts.push(i + 1); }
+    }
+    let last = *line_starts.last().unwrap_or(&0);
+    let skip = line_starts.len().saturating_sub(max_lines);
+    if skip > 0 {
+        println!("ferrite: {}: {} lines total, showing the last {} (earlier lines skipped)", header, line_starts.len(), max_lines);
+    }
+    println!("ferrite: =========== {} ===========", header);
+    let mut shown = 0usize;
+    for &s in &line_starts[skip..] {
+        if shown > 0 && shown % page_lines == 0 && s != last {
+            println!("ferrite: --- next page in {}s ---", pause_s);
+            let target = time::now() + pause_s * 1_000_000_000;
+            while time::now() < target { cpu::pause(); }
+        }
+        let end = data[s..].iter().position(|&b| b == b'\n').map(|p| s + p).unwrap_or(data.len());
+        match core::str::from_utf8(&data[s..end]) {
+            Ok(line) => println!("{}", line),
+            Err(_) => println!("{:x?}", &data[s..end]),
+        }
+        shown += 1;
+    }
+    println!("ferrite: ================= END OF {} =================", header);
+}
+
 fn dump_saved_panic_log() {
     let verbose = cmdline_has("panic-log-test");
     let root = fs::root();
@@ -144,33 +176,7 @@ fn dump_saved_panic_log() {
     // The panic sits at the end of the kernel message buffer; the banner and
     // early boot lines matter less than the exception itself, so keep the
     // tail when the log does not fit a few pages.
-    const MAX_LINES: usize = 80;
-    const PAGE_LINES: usize = 18;
-    let mut line_starts = alloc::vec![0usize];
-    for (i, &b) in data.iter().enumerate() {
-        if b == b'\n' && i + 1 < data.len() { line_starts.push(i + 1); }
-    }
-    let last = *line_starts.last().unwrap();
-    let skip = line_starts.len().saturating_sub(MAX_LINES);
-    if skip > 0 {
-        println!("ferrite: saved panic log: {} lines total, showing the last {} (earlier boot lines skipped)", line_starts.len(), MAX_LINES);
-    }
-    println!("ferrite: =========== PANIC LOG FROM THE PREVIOUS BOOT ===========");
-    let mut shown = 0usize;
-    for &s in &line_starts[skip..] {
-        if shown > 0 && shown % PAGE_LINES == 0 && s != last {
-            println!("ferrite: --- next page in 5s ---");
-            let target = time::now() + 5_000_000_000;
-            while time::now() < target { cpu::pause(); }
-        }
-        let end = data[s..].iter().position(|&b| b == b'\n').map(|p| s + p).unwrap_or(data.len());
-        match core::str::from_utf8(&data[s..end]) {
-            Ok(line) => println!("{}", line),
-            Err(_) => println!("{:x?}", &data[s..end]),
-        }
-        shown += 1;
-    }
-    println!("ferrite: ================= END OF SAVED PANIC LOG =================");
+    print_log_paged(&data, 80, 18, 5, "PANIC LOG FROM THE PREVIOUS BOOT");
     if let Ok(old) = log.lookup(b"ferrite-panic.log.1").or_else(|_| log.create(b"ferrite-panic.log.1", fs::S_IFREG | 0o644, 0)) {
         let _ = old.truncate(0);
         let mut off = 0usize;
@@ -406,6 +412,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         true,
         );
     }
+    // Debug aid: deliberate panic so a boot with panic-test exercises the
+    // panic log save, the exact not-saved reason and the paged in-panic
+    // kernel log replay, without waiting for a real fault.
+    if cmdline_has("panic-test") {
+        panic!("panic-test: deliberate panic to exercise the panic log and paged replay path");
+    }
     // Show a panic saved by a previous boot before the kthreads that are
     // most likely to panic again (shizoley selftest, guest boot) get started.
     dump_saved_panic_log();
@@ -540,21 +552,45 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     if depth == 0 { inet::panic_netconsole(); }
     
     let mut panic_log_saved = false;
-    if depth == 0 && ROOT_MOUNTED.load(core::sync::atomic::Ordering::Acquire) && fs::ext4::is_panic_safe() {
-        let extra = alloc::format!("\n[KERNEL PANIC CPU {}] {}\n", cpu, info);
-        panic_log_saved = persist_log(b"/var/log/ferrite-panic.log", &extra);
+    let mut not_saved_reason: &str = "";
+    if depth == 0 {
+        if !ROOT_MOUNTED.load(core::sync::atomic::Ordering::Acquire) {
+            not_saved_reason = "root not mounted yet";
+        } else if !fs::ext4::is_panic_safe() {
+            not_saved_reason = "ext4 not panic-safe (read-only, or its metadata lock is held by the faulting context)";
+        } else {
+            let extra = alloc::format!("\n[KERNEL PANIC CPU {}] {}\n", cpu, info);
+            if persist_log(b"/var/log/ferrite-panic.log", &extra) {
+                panic_log_saved = true;
+            } else {
+                not_saved_reason = "ext4 write failed";
+            }
+        }
     }
     if depth == 0 {
         if panic_log_saved {
             println!("ferrite: panic log saved to /var/log/ferrite-panic.log - it will be printed paged on the next boot");
         } else {
-            println!("ferrite: panic log NOT saved (root missing, read-only or ext4 not panic-safe)");
+            println!("ferrite: panic log NOT saved ({})", not_saved_reason);
+        }
+        // The console cannot scroll, so the only reliable record a human can
+        // photograph is the screen itself: replay the kernel log tail paged,
+        // one page every 5 seconds, before anything else may terminate the
+        // boot (the qemu debug exit on 0xf4, the watchdog, the reboot).
+        // Disable with panic.replay=0 on the cmdline.
+        if !cmdline_has("panic.replay=0") {
+            let snap = console::kmsg_snapshot();
+            print_log_paged(&snap, 72, 18, 5, "KERNEL LOG AT PANIC");
         }
     }
     console::mark_ram_ring_panic();
     power::mark_panic();
     
-    unsafe { cpu::outl(0xf4, 0x7f) };
+    // The isa-debug-exit device terminates qemu instantly; keep it out of
+    // panic-test boots so the paged replay can finish printing.
+    if !cmdline_has("panic-test") {
+        unsafe { cpu::outl(0xf4, 0x7f) };
+    }
     nvme::shutdown(true);
     let cl = cmdline();
     if cl.split(' ').any(|a| a == "ferrite.poweroff") {
@@ -572,6 +608,8 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     }
     if panic_log_saved {
         println!("ferrite: rebooting in 5s after panic (log at /var/log/ferrite-panic.log, replayed on the next boot)...");
+    } else if depth == 0 {
+        println!("ferrite: rebooting after panic (no log on disk: {} - the kernel log tail above was printed paged)", not_saved_reason);
     } else {
         println!("ferrite: rebooting in 5s after panic (no log on disk - photograph the screen)");
     }

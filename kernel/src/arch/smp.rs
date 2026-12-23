@@ -252,11 +252,12 @@ pub fn init_cpu_local(cpu_id: u32) {
 
 
 #[unsafe(no_mangle)]
-extern "C" fn ap_rust_entry(cpu_id: u64, apic_id: u64, percpu_ptr: u64, ist_base: u64) -> ! {
+extern "C" fn ap_rust_entry(cpu_id: u64, apic_id: u64, percpu_ptr: u64, _ist_base: u64) -> ! {
     let pc = unsafe { &mut *(percpu_ptr as *mut gdt::PerCpu) };
-    let df_top = ist_base + gdt::IST_STACK_SIZE as u64;
-    let nmi_top = ist_base + (2 * gdt::IST_STACK_SIZE) as u64;
-    let mc_top = ist_base + (3 * gdt::IST_STACK_SIZE) as u64;
+    // the BSP sized and allocated each IST stack separately before the SIPI
+    let df_top = pc.ist_df_top;
+    let nmi_top = pc.ist_nmi_top;
+    let mc_top = pc.ist_mc_top;
     unsafe { gdt::init_percpu(pc, cpu_id as u32, apic_id as u32, df_top, nmi_top, mc_top) };
     trap::load();
     init_cpu_local(cpu_id as u32);
@@ -329,11 +330,30 @@ pub fn init(madt_apic_ids: &[u32]) {
     
     for (idx, &apic_id) in aps[..nap].iter().enumerate() {
         let cpu_id = (idx + 1) as u32;
-        let Some(stack_pfn) = frame::alloc_pages(4) else { panic!("ap stack") }; 
-        let stack_top = p2v((stack_pfn as u64) << 12) + 65536;
-        let Some(ist_pfn) = frame::alloc_pages(4) else { panic!("ap ist stacks") }; 
-        let ist_base = p2v((ist_pfn as u64) << 12);
+        // The bootstrap stack and each of the three IST stacks get their own
+        // 4-page (16 KiB) allocation - the same size as every task kernel
+        // stack (KSTACK_SIZE). A single 4-page block for all three IST
+        // stacks and a 64 KiB bootstrap stack used to push 48 KiB past the
+        // allocation into whatever the frame allocator had handed out next
+        // door: the AP bootstrap, the watchdog NMI (IST[1]) and the DF/MC
+        // handlers then corrupted foreign allocations, which later surfaced
+        // as #SS (vector 12, err=0) on any CPU >= 1 and only on real
+        // hardware. IST stacks do not need to be contiguous with each
+        // other, so three independent allocations keep it fragmentation-safe.
+        let Some(stack_pfn) = frame::alloc_pages(4) else { panic!("ap stack") };
+        let stack_top = p2v((stack_pfn as u64) << 12) + 16384;
+        let Some(df_pfn) = frame::alloc_pages(4) else { panic!("ap ist stacks") };
+        let Some(nmi_pfn) = frame::alloc_pages(4) else { panic!("ap ist stacks") };
+        let Some(mc_pfn) = frame::alloc_pages(4) else { panic!("ap ist stacks") };
+        let df_top = p2v((df_pfn as u64) << 12) + 16384;
+        let nmi_top = p2v((nmi_pfn as u64) << 12) + 16384;
+        let mc_top = p2v((mc_pfn as u64) << 12) + 16384;
         let pc_ptr = Box::into_raw(Box::new(gdt::PerCpu::new()));
+        unsafe {
+            (*pc_ptr).ist_df_top = df_top;
+            (*pc_ptr).ist_nmi_top = nmi_top;
+            (*pc_ptr).ist_mc_top = mc_top;
+        }
         CPUS[cpu_id as usize].store(pc_ptr, Ordering::Release);
         APIC_IDS[cpu_id as usize].store(apic_id, Ordering::Release);
 
@@ -346,7 +366,7 @@ pub fn init(madt_apic_ids: &[u32]) {
                 cpu_id: cpu_id as u64,
                 apic_id: apic_id as u64,
                 percpu: pc_ptr as u64,
-                ist_base,
+                ist_base: df_top,
                 kernel_pml4: kernel_pml4_pa,
             });
         }
